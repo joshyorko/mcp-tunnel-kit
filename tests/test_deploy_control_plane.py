@@ -649,3 +649,82 @@ def test_network_check_handles_host_and_null_networks_without_stopping_productio
     rows=[{'Name':'host','IPAM':{'Config':None}},{'Name':'none','IPAM':{'Config':None}}]
     with patch.object(h,'run',side_effect=[b'a b',json.dumps(rows).encode(),b'[]']):
         assert h.network_check(d.profile()['network']) is False
+
+
+@pytest.fixture
+def memoryd_writer_context(recovery_context):
+    return {
+        **recovery_context,
+        'GITHUB_WORKFLOW_REF': (
+            'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/memoryd-writer-adapter.yml@refs/heads/main'
+        ),
+    }
+
+
+@pytest.mark.parametrize(('key', 'value'), [
+    ('GITHUB_REPOSITORY', 'joshyorko/mcp-tunnel-kit'),
+    ('GITHUB_REF', 'refs/heads/topic'),
+    ('GITHUB_EVENT_NAME', 'push'),
+    ('GITHUB_ACTOR', 'different-user'),
+    ('GITHUB_TRIGGERING_ACTOR', 'different-user'),
+    ('GITHUB_WORKFLOW_REF', 'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/executor-beta12-recovery.yml@refs/heads/main'),
+    ('RUNNER_NAME', 'different-runner'),
+])
+def test_memoryd_writer_rejects_alternate_workflow_context(memoryd_writer_context, key, value):
+    with pytest.raises(ValueError, match='Untrusted workflow/runner context'):
+        d.trusted_context({**memoryd_writer_context, key: value}, operation='memoryd-upgrade')
+
+
+@pytest.mark.parametrize('operation', [None, 'memoryd', 'deploy', 'executor-redeploy-pinned', 'job-app-preflight'])
+def test_private_memoryd_writer_dispatch_rejects_other_operations(memoryd_writer_context, operation):
+    with pytest.raises(ValueError, match='Untrusted workflow/runner context'):
+        d.trusted_context(memoryd_writer_context, operation=operation)
+
+
+def test_private_memoryd_writer_still_requires_pinned_ssh(memoryd_writer_context):
+    d.KEY.chmod(0o644)
+    with pytest.raises(ValueError, match='Runner SSH file ownership/mode mismatch'):
+        d.trusted_context(memoryd_writer_context, operation='memoryd-upgrade')
+
+
+@pytest.mark.parametrize(('approval', 'local', 'operation'), [
+    (False, False, 'memoryd-upgrade'),
+    (True, True, 'memoryd-upgrade'),
+    (True, False, 'deploy'),
+])
+def test_writer_approval_is_private_nonlocal_upgrade_only(memoryd_writer_context, approval, local, operation):
+    with patch.dict(os.environ, memoryd_writer_context, clear=True), patch.object(d, 'lock') as lock:
+        args = SimpleNamespace(operation=operation, local=local, approve_memoryd_writer=approval)
+        with pytest.raises(ValueError, match='MemoryD writer'):
+            d.execute(args)
+        lock.assert_not_called()
+
+
+def test_approved_memoryd_upgrade_uses_the_public_controller_checkout_commit(memoryd_writer_context):
+    controller_sha = 'a' * 40
+    private_workflow_sha = 'b' * 40
+    args = SimpleNamespace(operation='memoryd-upgrade', local=False, approve_memoryd_writer=True)
+    with patch.dict(os.environ, {**memoryd_writer_context, 'GITHUB_SHA': private_workflow_sha}, clear=True), \
+         patch.object(d, 'coordination_policy_override'), patch.object(d, 'lock', return_value=nullcontext()), \
+         patch.object(d.subprocess, 'check_output', return_value=controller_sha + '\n') as git, \
+         patch.object(d, 'upgrade_memoryd_adapter', return_value={'status': 'PASS'}) as upgrade:
+        assert d.execute(args) == {'status': 'PASS'}
+        git.assert_called_once_with(['git', 'rev-parse', 'HEAD'], cwd=d.ROOT, text=True)
+        upgrade.assert_called_once()
+        assert upgrade.call_args.args[0] == controller_sha
+        assert upgrade.call_args.kwargs == {'memoryd_writer': True}
+
+
+def test_same_memoryd_adapter_hash_refuses_writer_opt_in_before_staging(tmp_path):
+    inventory = {'authority': 'kamal', 'healthy': True, 'tunnel_count': 1, 'identity': 'unchanged'}
+    sha = 'f' * 64
+    receipts = {
+        'status': inventory, 'snapshot': inventory, 'current': inventory,
+        'memoryd-health': {'status': 'PASS', 'adapter_sha256': sha},
+        'memoryd-registration-check': {'registration_verified': True},
+    }
+    with patch.object(d, '_sha256_file', return_value=sha), \
+         patch.object(d, 'remote', side_effect=receipts.__getitem__) as remote:
+        with pytest.raises(ValueError, match='requires a new adapter artifact'):
+            d.upgrade_memoryd_adapter('a' * 40, tmp_path, memoryd_writer=True)
+        assert [call.args[0] for call in remote.call_args_list] == list(receipts)

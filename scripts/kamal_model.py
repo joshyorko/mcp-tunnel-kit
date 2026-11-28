@@ -179,7 +179,7 @@ def _accessory(service, image, host, network, *, options=None, **values):
 
 
 def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
-           cas_retired=False, job_app_origins=None):
+           cas_retired=False, job_app_origins=None, memoryd_writer=False):
     """Return a Kamal config as JSON (valid YAML), with no secret contents."""
     profile = _validate_profile(profile)
     images = validate_manifest(manifest)
@@ -421,6 +421,11 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
             "/opt/tunnel-kit/codex_memoryd_mcp.py:ro"
         ],
     )
+
+    if memoryd_writer:
+        token_file = '/run/secrets/memoryd-mcp-write-token'
+        memoryd_mcp['env']['clear']['CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE'] = token_file
+        memoryd_mcp['volumes'].append(f'{secret_dir}/memoryd-mcp-write-token:{token_file}:ro')
 
     config = {
         "service": "mcp-control-plane",

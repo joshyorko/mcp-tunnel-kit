@@ -380,3 +380,13 @@ def test_cli_reads_json_request_and_writes_only_valid_config(tmp_path):
 
     assert json.loads(result.stdout)["service"] == "mcp-control-plane"
     assert result.stderr == ""
+
+
+def test_memoryd_writer_opt_in_only_mounts_fixed_secret_file_path():
+    baseline = json.loads(kamal_model.render(profile(), manifest()))
+    enabled = json.loads(kamal_model.render(profile(), manifest(), memoryd_writer=True))
+    bridge = enabled['accessories']['memoryd-mcp']
+    mount = profile()['state_dir'] + '/secrets/memoryd-mcp-write-token:/run/secrets/memoryd-mcp-write-token:ro'
+    assert bridge['volumes'].pop() == mount
+    assert bridge['env']['clear'].pop('CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE') == '/run/secrets/memoryd-mcp-write-token'
+    assert enabled == baseline
