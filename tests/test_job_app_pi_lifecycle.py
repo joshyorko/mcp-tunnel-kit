@@ -377,3 +377,12 @@ class ForcedPreflightOnlyTest(unittest.TestCase):
         self.assertEqual(json.loads(reply.getvalue()),
                          {"status": "blocked", "reason": "mutation_not_enabled"})
         files.assert_not_called()
+
+    def test_managed_compose_uses_existing_runtime_state_contract(self):
+        source = Path(__file__).resolve().parents[1] / "deploy/job-apps/easy_apply.yaml"
+        config = source.read_text()
+        self.assertIn("name: easy-apply-private_state\n    external: true", config)
+        self.assertIn("network_mode: host", config)
+        self.assertNotIn("ports:", config)
+        self.assertEqual(config.count("create_host_path: false"), 3)
+        self.assertEqual(config.count("read_only: true"), 3)

@@ -287,6 +287,8 @@ def validate_compose_config(profile, app_name, config, image):
         raise ValueError("invalid_app_name")
     if not (app_name == "easy_apply" and isinstance(image, str) and EASY_LOCAL_RE.fullmatch(image)):
         _image_reference(image)
+        if not image.startswith(IMAGE_REPOSITORIES[app_name] + "@"):
+            raise ValueError("invalid_image_reference")
     app = profile["apps"][app_name]
     if not isinstance(config, dict) or set(config) - {"name", "services", "volumes", "networks"}:
         raise ValueError("unexpected_compose_top_level")
@@ -795,6 +797,10 @@ def _file_digest(path):
 
 def _host_files(profile):
     for name, app in profile["apps"].items():
+        if name == "tracker":
+            # Tracker's standalone backend validates the real environment and
+            # state probe. There is no legacy Tracker Compose file to adopt.
+            continue
         for key in ("compose_file", "environment_file"):
             path = Path(app[key])
             info = path.lstat()
