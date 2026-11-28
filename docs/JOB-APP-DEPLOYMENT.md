@@ -21,9 +21,10 @@ This repo owns the release pin and coordinated deployment.
    denied, the effective policy has no broader allow, and there is no Funnel.
    The VM adapters on their fixed Docker gateway ports enforce distinct bearer
    credentials and narrow tool catalogs. No new network tunnel or public ingress.
-5. Reuse the filtered private bridge from #79/#80. Tracker keeps the original
-   authentication path and uses a short-lived read-only app credential on the
-   new path. The Easy Apply upstream key is separate. Only each bridge's own
+5. Reuse the filtered private bridge from #79/#80. Tracker uses the dedicated
+   file-backed read credential on `/mcp/private-read` with Host
+   `127.0.0.1:3332`. Easy Apply uses its own upstream key on `/mcp` with
+   Host `127.0.0.1:8080`. Only each bridge's own
    inbound token goes into its Executor provider account. Keep all credentials
    out of Git, logs and deployment receipts.
 6. Render the two approved origins from the real Kamal generator. On any
@@ -37,6 +38,17 @@ This repo owns the release pin and coordinated deployment.
    state. Keep failed journals for controlled recovery. A recovery with
    absent containers must first prove existing state; recovery is not a
    volume restore or a database rewrite.
+
+For already-accepted apps, keep the Pi lifecycle in check-only mode while
+qualifying the routes. The paired app deploy is a workload switch and cannot
+be used as a route-only activation. Before enabling either Serve listener,
+verify the effective tailnet policy allows only the Executor VM to reach
+Pi 5-02 TCP 18091 and 18092. The reviewed policy must test both the VM allow
+and an unrelated peer's denial, including any existing wildcard grants.
+For Executor use the two fixed Kamal origins and separate secure account
+connections. On the phone, use the existing ChatGPT Executor connection and
+the two app namespaces: `job-hunt-tracker` for opportunity reads and
+`linkedin-easy-apply` for status and results of a known request key.
 
 Before live use, verify the existing GitHub environment restriction and owner
 review setting. Provision trusted runner SSH files, approved private package

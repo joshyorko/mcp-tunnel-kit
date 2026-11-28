@@ -16,6 +16,12 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, w
 from yarl import URL
 
 LIMIT = 2 * 1024 * 1024
+JOB_APP_ROUTES = {
+    (8091, 18091, '/mcp/private-read'): '127.0.0.1:3332',
+    (8092, 18092, '/mcp'): '127.0.0.1:8080',
+}
+TAILNET = ipaddress.ip_network('100.64.0.0/10')
+EASY_APPLY_STATUS_READS = frozenset({'public_search_status', 'public_search_results'})
 
 
 def listener_policy(subnet, gateway, port):
@@ -46,7 +52,13 @@ def private_file(path):
         return data.decode()
 
 
-def private_endpoint(endpoint):
+def job_app_host(url, listen_port):
+    if url.scheme == 'http' and ipaddress.ip_address(url.host) in TAILNET:
+        return JOB_APP_ROUTES.get((listen_port, url.port, url.raw_path))
+    return None
+
+
+def private_endpoint(endpoint, *, listen_port=None):
     url = URL(endpoint)
     try:
         address = ipaddress.ip_address(url.host)
@@ -54,7 +66,11 @@ def private_endpoint(endpoint):
         raise ValueError('A fixed private IP endpoint is required') from None
     networks = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10')
     if (url.scheme not in {'http', 'https'} or url.user is not None
-            or url.query_string or url.fragment or url.path != '/mcp'
+            or url.query_string or url.fragment
+            or (url.raw_path != '/mcp' and (
+                job_app_host(url, listen_port) is None
+                or endpoint != f'http://{url.host}:{url.port}{url.raw_path}'
+            ))
             or not any(address in ipaddress.ip_network(net) for net in networks)):
         raise ValueError('A fixed private /mcp endpoint is required')
     return url
@@ -67,7 +83,8 @@ def create_app(endpoint, inbound_token, upstream_token, read_tools, *, subnet, g
     Use a distinct instance and credential pair for each upstream app. The owner
     must verify read scope and live trust before supplying either credential.
     """
-    destination = private_endpoint(endpoint)
+    destination = private_endpoint(endpoint, listen_port=port)
+    upstream_host = job_app_host(destination, port)
     network, gateway, port = listener_policy(subnet, gateway, port)
     if not isinstance(read_tools, (list, tuple)):
         raise ValueError('An explicit read tool allowlist is required')
@@ -137,6 +154,9 @@ def create_app(endpoint, inbound_token, upstream_token, read_tools, *, subnet, g
                 raise ValueError()
             headers = {'Authorization': 'Bearer ' + token,
                        'Accept': 'application/json, text/event-stream'}
+            if upstream_host is not None:
+                # TCP Serve leaves HTTP untouched; each app requires its own loopback Host.
+                headers['Host'] = upstream_host
             protocol = request.headers.get('MCP-Protocol-Version')
             if protocol:
                 headers['MCP-Protocol-Version'] = protocol
@@ -161,7 +181,20 @@ def create_app(endpoint, inbound_token, upstream_token, read_tools, *, subnet, g
                     catalog = result['result'].get('tools')
                     if not isinstance(catalog, list) or any(not isinstance(t, dict) for t in catalog):
                         raise ValueError()
-                    result['result']['tools'] = [t for t in catalog if t.get('name') in tools]
+                    catalog = [t for t in catalog if t.get('name') in tools]
+                    if upstream_host == '127.0.0.1:8080':
+                        # The pinned Actions package marks these two actions nonconsequential.
+                        # Its MCP catalog may omit hints. Reject any explicit contradiction.
+                        for tool in catalog:
+                            if tool['name'] not in EASY_APPLY_STATUS_READS:
+                                continue
+                            hints = tool.setdefault('annotations', {})
+                            if (not isinstance(hints, dict)
+                                    or hints.get('readOnlyHint', True) is not True
+                                    or hints.get('destructiveHint', False) is not False):
+                                raise ValueError()
+                            hints.update(readOnlyHint=True, destructiveHint=False)
+                    result['result']['tools'] = catalog
                 return web.json_response(result, headers={'Cache-Control': 'no-store'})
         except (ValueError, TypeError, OSError, ClientError, TimeoutError):
             return web.json_response({'error': 'Private MCP request failed; details omitted'}, status=502)
