@@ -34,6 +34,68 @@ def test_wrong_source_or_runner_context_is_refused_before_ssh():
                 d.trusted_context({**good,key:'untrusted'})
 
 
+@pytest.fixture
+def recovery_context(tmp_path, monkeypatch):
+    monkeypatch.setattr(d, "INSTANCE", {})
+    monkeypatch.setattr(d, "LOCAL_CONFIGURED", False)
+    monkeypatch.setattr(d.socket, "gethostname", lambda: "pi5-01")
+    monkeypatch.setattr(d.os, "uname", lambda: SimpleNamespace(machine="aarch64"))
+    paths = tuple(tmp_path / name for name in ("ssh_config", "identity", "known_hosts"))
+    for path in paths:
+        path.touch(mode=0o600)
+    for name, path in zip(("SSH", "KEY", "KNOWN"), paths):
+        monkeypatch.setattr(d, name, path)
+    with patch.object(d, "validate_ssh_config") as validate:
+        yield {
+            "GITHUB_REPOSITORY": "joshyorko/mcp-tunnel-kit-deploy",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_REF_PROTECTED": "false",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_ACTOR": "joshyorko",
+            "GITHUB_TRIGGERING_ACTOR": "joshyorko",
+            "GITHUB_WORKFLOW_REF": "joshyorko/mcp-tunnel-kit-deploy/.github/workflows/executor-beta12-recovery.yml@refs/heads/main",
+            "RUNNER_NAME": "pi5-01-mcp-control-plane",
+        }
+        if validate.called:
+            validate.assert_called_once_with(*paths)
+
+
+@pytest.mark.parametrize("operation", ["executor-preflight", "executor-redeploy-pinned"])
+def test_private_executor_recovery_caller_is_admitted(recovery_context, operation):
+    d.trusted_context(recovery_context, operation=operation)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("GITHUB_REPOSITORY", "joshyorko/another-repo"),
+    ("GITHUB_REF", "refs/heads/topic"),
+    ("GITHUB_EVENT_NAME", "push"),
+    ("GITHUB_ACTOR", "another-user"),
+    ("GITHUB_TRIGGERING_ACTOR", "another-user"),
+    ("GITHUB_WORKFLOW_REF", "joshyorko/mcp-tunnel-kit-deploy/.github/workflows/other.yml@refs/heads/main"),
+    ("RUNNER_NAME", "other-runner"),
+])
+def test_private_executor_recovery_rejects_wrong_context(recovery_context, key, value):
+    with pytest.raises(ValueError, match="Untrusted workflow/runner context"):
+        d.trusted_context({**recovery_context, key: value}, operation="executor-preflight")
+
+
+@pytest.mark.parametrize("operation", [None, "status", "cas", "deploy", "rollback", "job-app-preflight"])
+def test_private_executor_recovery_rejects_other_operations(recovery_context, operation):
+    with pytest.raises(ValueError, match="Untrusted workflow/runner context"):
+        d.trusted_context(recovery_context, operation=operation)
+
+
+def test_private_executor_recovery_still_checks_ssh_file_modes(recovery_context):
+    d.KEY.chmod(0o644)
+    with pytest.raises(ValueError, match="Runner SSH file ownership/mode mismatch"):
+        d.trusted_context(recovery_context, operation="executor-preflight")
+
+
+def test_original_public_workflow_context_still_works(recovery_context):
+    public = {key: recovery_context[key] for key in ("GITHUB_REF", "GITHUB_EVENT_NAME", "RUNNER_NAME")}
+    d.trusted_context({**public, "GITHUB_REPOSITORY": "joshyorko/mcp-tunnel-kit"}, operation="deploy")
+
+
 def test_execute_requires_private_profile_before_runner_checks_or_transport(tmp_path):
     args=type('A',(),{'local':False,'operation':'preflight','approve_full_stack':False})()
     missing=tmp_path/'missing-instance.json'

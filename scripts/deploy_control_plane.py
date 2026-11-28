@@ -70,9 +70,19 @@ def trusted_context(env, local=False, operation=None):
     if INSTANCE is None:raise ValueError('Private instance profile must be loaded before deployment')
     if not (local and LOCAL_CONFIGURED):
         if socket.gethostname()!='pi5-01' or os.uname().machine!='aarch64':raise ValueError('Deployment must run on the approved ARM64 Pi')
-        event=env.get('GITHUB_EVENT_NAME')
-        approved_event=event=='workflow_dispatch'
-        if not local and (LOCAL_CONFIGURED or env.get('GITHUB_REPOSITORY')!='joshyorko/mcp-tunnel-kit' or env.get('GITHUB_REF')!='refs/heads/main' or not approved_event or env.get('RUNNER_NAME')!='pi5-01-mcp-control-plane'):
+        repository = env.get('GITHUB_REPOSITORY')
+        private_recovery = (
+            repository == 'joshyorko/mcp-tunnel-kit-deploy'
+            and env.get('GITHUB_WORKFLOW_REF') == 'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/executor-beta12-recovery.yml@refs/heads/main'
+            and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'joshyorko'
+            and operation in ('executor-preflight', 'executor-redeploy-pinned')
+        )
+        if not local and (
+            LOCAL_CONFIGURED or (repository != 'joshyorko/mcp-tunnel-kit' and not private_recovery)
+            or env.get('GITHUB_REF') != 'refs/heads/main'
+            or env.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or env.get('RUNNER_NAME') != 'pi5-01-mcp-control-plane'
+        ):
             raise ValueError('Untrusted workflow/runner context')
     for p in (SSH,KEY,KNOWN):
         s=p.lstat()
