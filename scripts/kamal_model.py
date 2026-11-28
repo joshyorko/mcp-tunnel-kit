@@ -209,14 +209,21 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
     if memoryd_lifecycle_fixture is not None:
         if (not _keys(memoryd_lifecycle_fixture, {"backend_image", "volume"})
                 or not allow_memoryd_mcp or not cas_retired
-                or memoryd_writer or memoryd_recovery is not None):
+                or memoryd_writer or job_origins
+                or not re.fullmatch(r"memoryd-fixture-[a-f0-9]{32}", host)
+                or state != f"/tmp/{host}" or network != host
+                or any(not profile[key].startswith(state + "/")
+                       for key in ("ssh_key", "ssh_config", "ssh_known_hosts"))
+                or not images["executor"].startswith(_REPOSITORIES["executor"] + "@")):
             raise ValueError("MemoryD lifecycle requires an isolated fixture model")
         candidate = memoryd_lifecycle_fixture["backend_image"]
         volume = memoryd_lifecycle_fixture["volume"]
-        if (not isinstance(candidate, str) or candidate == _CODEX_MEMORYD_IMAGE
+        rollback = candidate == _CODEX_MEMORYD_IMAGE
+        stage = "rollback" if rollback else "candidate"
+        if (not isinstance(candidate, str)
                 or not re.fullmatch(r"ghcr\.io/joshyorko/codex-memoryd@sha256:[a-f0-9]{64}", candidate)
-                or not isinstance(volume, str) or not re.fullmatch(r"memoryd-fixture-[a-f0-9]{32}", volume)):
-            raise ValueError("MemoryD fixture requires a candidate digest and a disposable volume")
+                or volume != f"{host}-{stage}" or rollback != (memoryd_recovery is not None)):
+            raise ValueError("MemoryD fixture requires an exact image, stage volume and rollback pin")
         memoryd_image = candidate
 
     executor = _accessory(
@@ -443,6 +450,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
 
     if memoryd_lifecycle_fixture is not None:
         memoryd["volumes"] = [f"{volume}:/data"]
+    if memoryd_lifecycle_fixture is not None and not rollback:
         for key, filename in (
             ("CODEX_MEMORYD_LIFECYCLE_TOKEN_FILE", "lifecycle"),
             ("CODEX_MEMORYD_LIFECYCLE_APPLY_GRANT_FILE", "apply-grant"),
@@ -494,16 +502,28 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
     }
     if cas_retired:
         del config["accessories"]["cas"]
+    if memoryd_lifecycle_fixture is not None:
+        config["service"] = host
+        config["image"] = images["executor"]
+        config["accessories"] = {"executor": executor, "memoryd": memoryd, "memoryd-mcp": memoryd_mcp}
+        for name, accessory in config["accessories"].items():
+            accessory["service"] = f"{host}-{name}"
+        executor["volumes"] = [f"{host}-executor:/app/data"]
+        executor["env"]["clear"]["EXECUTOR_URL_ALLOW_HTTP_ORIGINS"] = json.dumps([f"http://{gateway}:8090"])
     return json.dumps(config, indent=2) + "\n"
 
 
 def main():
     try:
         request = json.load(sys.stdin)
-        if _keys(request, {"profile", "manifest", "memoryd_lifecycle_fixture"}):
+        fixture_keys = {"profile", "manifest", "memoryd_lifecycle_fixture"}
+        if _keys(request, fixture_keys) or _keys(request, fixture_keys | {"memoryd_recovery"}):
+            if request["memoryd_lifecycle_fixture"] is None:
+                _invalid()
             sys.stdout.write(render(
                 request["profile"], request["manifest"],
                 cas_retired=True, memoryd_lifecycle_fixture=request["memoryd_lifecycle_fixture"],
+                memoryd_recovery=request.get("memoryd_recovery"),
             ))
         elif _keys(request, {"profile", "manifest"}):
             sys.stdout.write(render(request["profile"], request["manifest"]))
