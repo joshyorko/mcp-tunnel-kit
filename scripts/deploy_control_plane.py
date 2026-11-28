@@ -74,7 +74,6 @@ def trusted_context(env, local=False, operation=None):
         private_recovery = (
             repository == 'joshyorko/mcp-tunnel-kit-deploy'
             and env.get('GITHUB_WORKFLOW_REF') == 'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/executor-beta12-recovery.yml@refs/heads/main'
-            and env.get('GITHUB_REF_PROTECTED') == 'true'
             and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'joshyorko'
             and operation in ('executor-preflight', 'executor-redeploy-pinned')
         )

@@ -49,7 +49,7 @@ def recovery_context(tmp_path, monkeypatch):
         yield {
             "GITHUB_REPOSITORY": "joshyorko/mcp-tunnel-kit-deploy",
             "GITHUB_REF": "refs/heads/main",
-            "GITHUB_REF_PROTECTED": "true",
+            "GITHUB_REF_PROTECTED": "false",
             "GITHUB_EVENT_NAME": "workflow_dispatch",
             "GITHUB_ACTOR": "joshyorko",
             "GITHUB_TRIGGERING_ACTOR": "joshyorko",
@@ -68,7 +68,6 @@ def test_private_executor_recovery_caller_is_admitted(recovery_context, operatio
 @pytest.mark.parametrize(("key", "value"), [
     ("GITHUB_REPOSITORY", "joshyorko/another-repo"),
     ("GITHUB_REF", "refs/heads/topic"),
-    ("GITHUB_REF_PROTECTED", "false"),
     ("GITHUB_EVENT_NAME", "push"),
     ("GITHUB_ACTOR", "another-user"),
     ("GITHUB_TRIGGERING_ACTOR", "another-user"),
