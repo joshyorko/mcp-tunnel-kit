@@ -386,3 +386,26 @@ class ForcedPreflightOnlyTest(unittest.TestCase):
         self.assertNotIn("ports:", config)
         self.assertEqual(config.count("create_host_path: false"), 3)
         self.assertEqual(config.count("read_only: true"), 3)
+
+    def test_accepted_easy_recovery_does_not_create_volume_or_allow_another_writer(self):
+        from unittest.mock import Mock, patch
+        easy = lifecycle.EasyComposeBackend.__new__(lifecycle.EasyComposeBackend)
+        easy.profile = {}
+        easy.docker = Mock()
+        image_id = "sha256:" + "a" * 64
+        baseline = {"candidate_id": image_id, "volume_birth": "2026-11-28T00:00:00Z",
+                    "mounts": {"/var/lib/easy-apply": ["volume", "easy-apply-private_state", True]}}
+        easy.inventory = Mock(return_value=None)
+        easy.volume_birth = Mock(return_value=baseline["volume_birth"])
+        easy.plan = Mock()
+        easy.image = Mock(return_value={"Id": image_id})
+        easy.verify = Mock()
+        easy.docker._docker.return_value = b""
+        with patch.object(lifecycle, "_compose_apply") as compose:
+            easy.recover(None, EASY, baseline)
+            compose.assert_called_once_with(easy.profile, "easy_apply", EASY)
+        easy.docker._docker.return_value = b"unrelated-writer"
+        with patch.object(lifecycle, "_compose_apply") as compose:
+            with self.assertRaisesRegex(ValueError, "resource_inventory_mismatch"):
+                easy.recover(None, EASY, baseline)
+            compose.assert_not_called()

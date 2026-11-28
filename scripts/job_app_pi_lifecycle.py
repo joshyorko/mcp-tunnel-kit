@@ -863,10 +863,15 @@ class EasyComposeBackend:
                                      "method": "POST", "path": "/mcp", "status": 401}):
             raise ValueError("resource_inventory_mismatch")
 
-    def inventory(self):
+    def inventory(self, *, allow_absent=False):
         raw = self.docker._docker("container", "ls", "-aq", "--no-trunc", "--filter",
                                   "label=com.docker.compose.project=easy-apply-private")
-        identity, = raw.decode("ascii").split()
+        ids = raw.decode("ascii").split()
+        if not ids and allow_absent:
+            return None
+        if len(ids) != 1:
+            raise ValueError("resource_inventory_mismatch")
+        identity = ids[0]
         if not re.fullmatch(r"[a-f0-9]{64}", identity):
             raise ValueError("resource_inventory_mismatch")
         row, = json.loads(self.docker._docker("container", "inspect", identity))
@@ -890,12 +895,40 @@ class EasyComposeBackend:
             observed[dest] = [kind, src, rw]
         if observed.get("/var/lib/easy-apply") != ["volume", "easy-apply-private_state", True]:
             raise ValueError("resource_inventory_mismatch")
+        return {"running": row["State"]["Running"], "image_id": row["Image"],
+                "mounts": observed, "volume_birth": self.volume_birth()}
+
+    def volume_birth(self):
         volume, = json.loads(self.docker._docker("volume", "inspect", "easy-apply-private_state"))
         if (volume["Name"] != "easy-apply-private_state"
                 or (volume.get("Labels") or {}).get("com.docker.compose.project") != "easy-apply-private"):
             raise ValueError("resource_inventory_mismatch")
-        return {"running": row["State"]["Running"], "image_id": row["Image"],
-                "mounts": observed, "volume_birth": volume["CreatedAt"]}
+        return volume["CreatedAt"]
+
+    def check_recovery(self, current, reference, baseline):
+        if current is None:
+            if (self.volume_birth() != baseline["volume_birth"]
+                    or self.docker._docker("container", "ls", "-q", "--filter",
+                                           "volume=easy-apply-private_state").strip()):
+                raise ValueError("resource_inventory_mismatch")
+            for kind, path, writable in baseline["mounts"].values():
+                if kind == "bind" and (writable or not Path(path).is_file()
+                                       or Path(path).resolve() != Path(path)):
+                    raise ValueError("resource_inventory_mismatch")
+        elif (current["image_id"] != baseline["candidate_id"]
+              or any(current[key] != baseline[key] for key in ("mounts", "volume_birth"))):
+            raise ValueError("resource_inventory_mismatch")
+        if self.image(reference)["Id"] != baseline["candidate_id"]:
+            raise ValueError("image_not_qualified")
+        self.plan(reference, baseline)
+
+    def recover(self, current, reference, baseline):
+        self.check_recovery(current, reference, baseline)
+        if current is None:
+            _compose_apply(self.profile, "easy_apply", reference)
+            self.verify(baseline["candidate_id"], baseline)
+        elif not current["running"]:
+            self.converge(reference, baseline["candidate_id"], baseline)
 
     def image(self, reference):
         item, = json.loads(self.docker._docker("image", "inspect", reference))
@@ -1032,13 +1065,9 @@ def operate_pi(request, profile, tracker_settings, tracker, easy, tailnet, prior
             raise ValueError("generation_mismatch")
         if prior["phase"] in {"accepted", "recovering_accepted"} and operation in {"check", "apply"}:
             running = tracker.verify_staged(prior["tracker"], contract)
-            current = easy.inventory()
+            current = easy.inventory(allow_absent=True)
             baseline = prior["easy"]
-            if (current["image_id"] != baseline["candidate_id"]
-                    or any(current[key] != baseline[key] for key in ("mounts", "volume_birth"))
-                    or easy.image(prior["images"]["easy_apply"])["Id"] != baseline["candidate_id"]):
-                raise ValueError("resource_inventory_mismatch")
-            easy.plan(prior["images"]["easy_apply"], baseline)
+            easy.check_recovery(current, prior["images"]["easy_apply"], baseline)
             readiness(tailnet.status(), tailnet.serve_status(), policy, prior["routes"])
             if operation == "check":
                 return
@@ -1046,8 +1075,8 @@ def operate_pi(request, profile, tracker_settings, tracker, easy, tailnet, prior
             persist(prior)
             if not running:
                 tracker.start(prior["tracker"]["candidate_id"])
-            if not current["running"]:
-                easy.converge(prior["images"]["easy_apply"], baseline["candidate_id"], baseline)
+            if current is None or not current["running"]:
+                easy.recover(current, prior["images"]["easy_apply"], baseline)
 
             def save_accepted_routes(names):
                 prior["routes"] = names
