@@ -118,7 +118,6 @@ jobs:
           NATIVE_THREAD_ID: ${{ inputs.native_thread_id }}
           CAS_COORDINATION_POLICY_DIR: ${{ inputs.cas_coordination_policy_dir }}
           FULL_APPROVAL: ${{ inputs.approve_full_stack }}
-          JOB_APPS_ENVIRONMENT_APPROVED: ${{ vars.JOB_APPS_ENVIRONMENT_APPROVED }}
           JOB_APPS_GITHUB_TOKEN: ${{ startsWith(inputs.operation, 'job-app-') && github.token || '' }}
           BRIDGE_KUBECTL_PATH_APPROVAL: ${{ inputs.approve_bridge_kubectl_path }}
           SCOPE_BINDING_APPROVAL: ${{ inputs.approve_scope_binding_rebind }}
@@ -132,6 +131,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${OPTIONAL_TUNNEL_API_KEY:-}" ]; then export CONTROL_PLANE_API_KEY="$OPTIONAL_TUNNEL_API_KEY"; fi
+          case "$OPERATION" in
+            job-app-deploy|job-app-recover) printf 'Job app mutation is not enabled\n' >&2; exit 1 ;;
+          esac
           args=("$OPERATION")
           if [ -n "$CAS_COORDINATION_POLICY_DIR" ]; then args+=(--cas-coordination-policy-dir "$CAS_COORDINATION_POLICY_DIR"); fi
           if [ "$FULL_APPROVAL" = true ]; then args+=(--approve-full-stack); fi

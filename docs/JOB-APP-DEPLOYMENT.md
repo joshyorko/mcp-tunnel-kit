@@ -75,14 +75,22 @@ already-existing named state volume under its existing Compose project.
 ### Current rollout interlocks
 
 Only the diagnostic and preflight are exposed for dispatch while this source
-is under review. The checked-in image lock is intentionally empty; the target
-also refuses mutation until a reviewed adoption of the standalone Tracker
-container is rehearsed with the exact bind paths, Rails environment, UID/GID,
+is under review. The checked-in image lock is intentionally empty; the forced-command boundary is also check-only until a reviewed adoption of
+the standalone Tracker container is rehearsed with the exact bind paths, Rails environment, UID/GID,
 and Pi 4 namespace. An older workspace bind must not shadow the immutable
 Rails image; preserve the old container stopped alongside the new release so
 rollback can recover it without creating a second writer.
 
-There is no live app registration or routing proof yet. The VM's runtime
+There is no live app registration or routing proof yet. The target-side
+candidate now stages Tracker without starting it, retains the old container,
+keeps the existing /data and workspace storage directory and the fixed
+read-only credential bind, and only switches after proving the old container
+stopped. It can restore the prior Easy Apply image by verified local image
+ID and existing state volume. Stopped same-generation containers are the
+only recovery case implemented; missing containers and later generations
+remain guarded. The target requires the exact release pins in a root-owned
+review receipt even for a pull-only preflight.
+ The VM's runtime
 preflight expects the verified private source/account receipt; the source
 registration and account-setup helpers are not invoked by the deployment
 controller in this draft. Tailnet intent and its fixtures are not evidence of

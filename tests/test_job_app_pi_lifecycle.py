@@ -4,9 +4,10 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import job_app_pi_lifecycle as lifecycle
 from job_app_pi_lifecycle import (
     validate_request, select_rollback_images, validate_stack_inventory,
-    validate_image_inspection, validate_profile, validate_compose_config, adopt_tracker,
+    validate_image_inspection, validate_profile, validate_compose_config, adopt_tracker, operate_pi,
 )
 
 
@@ -293,6 +294,29 @@ class TrackerAdoptionTest(unittest.TestCase):
 
         return Backend()
 
+    def test_two_app_preflight_refuses_easy_before_any_tracker_mutation(self):
+        contract = self.values()
+        tracker = self.backend(contract)
+        class Easy:
+            def preflight(self, image, revision):
+                raise ValueError("rollback_unavailable")
+        class Tailnet:
+            def status(self):
+                return {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.1.2"]},
+                        "Peer": {"vm": {"TailscaleIPs": ["100.64.1.3"]}}}
+            def serve_status(self):
+                return {}
+        snapshots = []
+        request = {"generation": GENERATION, "operation": "apply",
+                   "images": {"tracker": TRACKER, "easy_apply": EASY},
+                   "revisions": {"tracker": "2"*40, "easy_apply": "3"*40}}
+        with self.assertRaisesRegex(ValueError, "rollback_unavailable"):
+            operate_pi(request, RequestTest.profile(), {"contract": contract},
+                       tracker, Easy(), Tailnet(), None, snapshots.append)
+        self.assertEqual(snapshots, [])
+        self.assertEqual(tracker.events, ["preflight"])
+        self.assertTrue(tracker.legacy_running)
+
     def test_adopts_only_after_immutable_image_and_exact_state_proof(self):
         contract = self.values()
         backend = self.backend(contract)
@@ -338,3 +362,18 @@ class TrackerAdoptionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ForcedPreflightOnlyTest(unittest.TestCase):
+    def test_ssh_apply_refuses_before_opening_profile(self):
+        from io import BytesIO, StringIO
+        from unittest.mock import patch
+        reply = StringIO()
+        req = {"operation": "rollback", "generation": "a" * 40}
+        with patch.object(lifecycle.os, "geteuid", return_value=0), \
+                patch.object(lifecycle, "_secure_json") as files:
+            result = lifecycle.main(BytesIO(json.dumps(req).encode()), reply)
+        self.assertEqual(result, 1)
+        self.assertEqual(json.loads(reply.getvalue()),
+                         {"status": "blocked", "reason": "mutation_not_enabled"})
+        files.assert_not_called()

@@ -21,7 +21,7 @@ BLOCK_REASONS = frozenset({
     "health_check_failed", "generation_mismatch", "rollback_unavailable",
     "journal_invalid", "tailnet_policy_unverified", "operation_failed",
     "vm-job-app-runtime-unready", "pi-target-unreachable", "diagnostic-unavailable",
-    "missing-app-auth",
+    "missing-app-auth", "release_pin_unverified", "mutation_not_enabled",
 })
 TARGET = "pi5-02"
 IMAGE_FIELDS = {"repository", "image_digest", "source_revision", "qualification_run", "acceptance_run"}
@@ -81,7 +81,7 @@ def operate(operation, manifest, *, pi, vm):
             receipt = boundary(phase, context)
             if isinstance(receipt, dict):
                 return (receipt.get("status") == "ready",
-                        receipt.get("reason") if receipt.get("reason") in BLOCK_REASONS else None)
+                        receipt.get("reason") if isinstance(receipt.get("reason"),str) and receipt["reason"] in BLOCK_REASONS else None)
         except (OSError, ValueError, TimeoutError, RuntimeError, subprocess.SubprocessError):
             pass
         return False, "diagnostic-unavailable"
@@ -104,6 +104,12 @@ def operate(operation, manifest, *, pi, vm):
         context = {"generation": generation} if phase in {"commit", "verify"} else request
         passed,reason=invoke(boundary,phase,context=context)
         if not passed:
+            # After a commit request a lost response cannot distinguish an
+            # accepted release from an interrupted commit. Preserve receipts,
+            # then reconcile; never tear down a proven service on ambiguity.
+            if phase == "commit":
+                return {"status": "recovery-required", "failed_phase": label,
+                        "generation": generation, "reason": reason}
             compensation = [
                 invoke(done, "rollback", context={"generation": generation})[0]
                 for done in reversed(attempted)
@@ -177,7 +183,7 @@ class ForcedSSH:
         if type(receipt) is dict and receipt.get("status")=="ready" and response.returncode==0:
             return {"status":"ready"}
         reason=receipt.get("reason") if type(receipt) is dict else None
-        return {"status":"blocked","reason":reason if reason in BLOCK_REASONS else "diagnostic-unavailable"}
+        return {"status":"blocked","reason":reason if isinstance(reason,str) and reason in BLOCK_REASONS else "diagnostic-unavailable"}
 
 
 def protected(environment, branches):

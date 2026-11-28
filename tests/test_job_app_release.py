@@ -159,3 +159,20 @@ class ProductionProtectionTest(unittest.TestCase):
                                            branches))
         self.assertFalse(release.protected(environment, {"branch_policies": [{"type": "branch", "name": "*"}],
                                                          "total_count": 1}))
+
+
+def test_unknown_commit_does_not_remove_verified_apps():
+    from subprocess import TimeoutExpired
+    from unittest.mock import Mock
+    manifest = json.loads((ROOT / "config/job-app-release.json").read_text())
+    for index, app in enumerate(manifest["apps"].values(), start=1):
+        app.update(image_digest="sha256:" + str(index) * 64,
+                   source_revision=str(index) * 40, qualification_run=12345,
+                   acceptance_run=54321)
+    ready = {"status": "ready"}
+    vm = Mock(return_value=ready)
+    pi = Mock(side_effect=[ready, ready, ready, TimeoutExpired(["ssh"], 420)])
+    result = release.operate("deploy", manifest, pi=pi, vm=vm)
+    assert result["status"] == "recovery-required"
+    assert result["failed_phase"] == "pi_commit"
+    assert all(c.args[0] != "rollback" for c in vm.call_args_list + pi.call_args_list)
