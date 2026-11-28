@@ -9,7 +9,7 @@ import io
 from contextlib import redirect_stderr
 from unittest.mock import patch
 
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer, unused_port
 from yarl import URL
 
@@ -88,6 +88,20 @@ class PolicyTests(unittest.TestCase):
             bridge.create_app('http://10.0.0.1/mcp', INBOUND, INBOUND, ['read'],
                               subnet='192.168.50.0/24', gateway='192.168.50.1', port=8091)
 
+    def test_tracker_private_path_requires_the_fixed_tailnet_route(self):
+        tracker = 'http://100.64.0.1:18091/mcp/private-read'
+        self.assertEqual(str(bridge.private_endpoint(tracker, listen_port=8091)), tracker)
+        for endpoint, port in (
+            (tracker, 8092),
+            (tracker.replace('18091', '18092'), 8091),
+            (tracker.replace('100.64.0.1', '192.168.50.4'), 8091),
+            (tracker.replace('http:', 'https:'), 8091),
+            (tracker.replace('/private-read', '/%70rivate-read'), 8091),
+            (tracker + '?other=1', 8091),
+        ):
+            with self.subTest(endpoint=endpoint, port=port), self.assertRaises(ValueError):
+                bridge.private_endpoint(endpoint, listen_port=port)
+
     def test_listener_rejects_public_wildcard_non_gateway_and_broad_subnet(self):
         for subnet, gateway, port in [('0.0.0.0/0', '0.0.0.0', 8091),
                 ('192.168.50.0/24', '0.0.0.0', 8091), ('192.168.50.0/24', '192.168.50.2', 8091),
@@ -152,6 +166,57 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
         await self.remote.close()
         self.credentials.cleanup()
+
+    async def test_job_routes_preserve_exact_backend_path_and_loopback_host(self):
+        import ipaddress
+
+        async def assert_upstream(request):
+            self.assertEqual(request.path, path)
+            self.assertEqual(request.headers.getall('Host'), [host])
+            self.assertEqual(request.headers.getall('Authorization'), ['Bearer ' + UPSTREAM])
+            self.assertEqual(request.headers.get('MCP-Protocol-Version'), '2025-03-26')
+            return web.json_response({'jsonrpc': '2.0', 'id': 1,
+                                      'result': {'tools': [read_tool.copy(), {'name': 'write'}]}})
+
+        for listen, port, path, host, name in (
+            (8091, 18091, '/mcp/private-read', '127.0.0.1:3332', 'list_opportunities'),
+            (8092, 18092, '/mcp', '127.0.0.1:8080', 'public_search_status'),
+        ):
+            with self.subTest(listen=listen):
+                read_tool = {'name': name}
+                expected = [read_tool] if listen == 8091 else [
+                    {'name': name, 'annotations': {'readOnlyHint': True, 'destructiveHint': False}},
+                ]
+                app = web.Application()
+                app.router.add_post(path, assert_upstream)
+                async with TestServer(app) as backend:
+                    original = ClientSession._request
+
+                    async def connect_to_fixture(session, method, url, **kwargs):
+                        if url == URL(f'http://100.64.0.1:{port}{path}'):
+                            url = backend.make_url(path)
+                        return await original(session, method, url, **kwargs)
+
+                    bridge_port = unused_port()
+                    policy = (ipaddress.ip_network('127.0.0.0/24'), '127.0.0.1', bridge_port)
+                    with patch.object(bridge, 'listener_policy', return_value=policy):
+                        adapter = bridge.create_app(f'http://100.64.0.1:{port}{path}', INBOUND,
+                                                    UPSTREAM, [name], subnet='192.168.50.0/24',
+                                                    gateway='192.168.50.1', port=listen)
+                    async with TestClient(TestServer(adapter, port=bridge_port)) as client:
+                        with patch.object(ClientSession, '_request', connect_to_fixture):
+                            headers = {
+                                'Authorization': 'Bearer ' + INBOUND,
+                                'MCP-Protocol-Version': '2025-03-26',
+                            }
+                            body = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+                            response = await client.post('/mcp', headers=headers, json=body)
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual((await response.json())['result']['tools'], expected)
+                            if listen == 8092:
+                                read_tool['annotations'] = {'destructiveHint': True}
+                                response = await client.post('/mcp', headers=headers, json=body)
+                                self.assertEqual(response.status, 502)
 
     async def test_atomic_renewal_is_used_on_next_request_without_restart(self):
         headers = {'Authorization': 'Bearer ' + INBOUND}

@@ -19,6 +19,7 @@ class VMRuntimeTest(unittest.TestCase):
     def test_only_fixed_origins_and_pinned_pi_targets(self):
         result = runtime.plan(self.config, gateway="172.20.0.1", subnet="172.20.0.0/24")
         self.assertEqual(result["tracker"]["origin"], "http://172.20.0.1:8091")
+        self.assertEqual(result["tracker"]["endpoint"], "http://100.82.2.10:18091/mcp/private-read")
         self.assertEqual(result["easy_apply"]["endpoint"], "http://100.82.2.10:18092/mcp")
         self.assertEqual(result["tracker"]["unit"], "mcp-job-tracker.service")
 

@@ -7,6 +7,7 @@ from job_app_executor import APP_CONTRACTS
 
 VM_UNIT = {"tracker": "mcp-job-tracker.service", "easy_apply": "mcp-job-easy-apply.service"}
 PI_PORT = {"tracker": 18091, "easy_apply": 18092}
+PI_PATH = {"tracker": "/mcp/private-read", "easy_apply": "/mcp"}
 DOCKER_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
@@ -39,7 +40,7 @@ def plan(value, *, gateway, subnet):
         port = APP_CONTRACTS[name]["port"]
         out[name] = {"unit": unit, "config": _path(app["config"]), "port": port,
                      "origin": f"http://{vm_gateway}:{port}", "gateway": str(vm_gateway),
-                     "subnet": str(net), "endpoint": f"http://{pi}:{PI_PORT[name]}/mcp",
+                     "subnet": str(net), "endpoint": f"http://{pi}:{PI_PORT[name]}{PI_PATH[name]}",
                      "tools": tuple(APP_CONTRACTS[name]["readonly_tools"])}
     if len({entry["config"] for entry in out.values()}) != len(out):
         raise ValueError("Job bridge configurations must be separate")
