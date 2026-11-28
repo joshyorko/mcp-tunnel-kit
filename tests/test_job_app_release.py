@@ -176,3 +176,29 @@ def test_unknown_commit_does_not_remove_verified_apps():
     assert result["status"] == "recovery-required"
     assert result["failed_phase"] == "pi_commit"
     assert all(c.args[0] != "rollback" for c in vm.call_args_list + pi.call_args_list)
+
+
+def test_runner_ack_never_executes_config_proxies_or_arbitrary_commands(tmp_path):
+    from unittest.mock import Mock
+    from subprocess import CompletedProcess
+    files = {
+        "ssh_config": "Host pi5-02-preflight\n HostName 10.9.8.7\n User pi5-preflight\n",
+        "known_hosts": "10.9.8.7 ssh-ed25519 c3ludGhldGljLWhvc3Qta2V5\n",
+        "id_ed25519": "",
+    }
+    tmp_path.chmod(0o700)
+    for name, body in files.items():
+        (tmp_path / name).write_text(body)
+        (tmp_path / name).chmod(0o600)
+    run = Mock(return_value=CompletedProcess([], 0, b"PI5-02-PREFLIGHT-OK\n", b""))
+    assert release.runner_ack(tmp_path, run=run) == {"status": "verified-ack-only"}
+    argv = run.call_args.args[0]
+    assert argv[1:3] == ["-F", "/dev/null"]
+    assert argv[-2:] == ["pi5-preflight@10.9.8.7", "preflight"]
+    assert "StrictHostKeyChecking=yes" in argv
+    run.return_value = CompletedProcess([], 0, b"PI5-02-PREFLIGHT-OK\nother output\n", b"")
+    assert release.runner_ack(tmp_path, run=run) == {"status": "ack-not-verified"}
+    run.reset_mock()
+    (tmp_path / "ssh_config").write_text(files["ssh_config"] + " HostName 10.9.8.9\n")
+    assert release.runner_ack(tmp_path, run=run) == {"status": "preflight-files-invalid"}
+    run.assert_not_called()

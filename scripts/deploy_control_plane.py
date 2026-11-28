@@ -1797,9 +1797,10 @@ def job_apps_workflow(operation, directory):
     env_review=github_protection(os.environ.get('JOB_APPS_GITHUB_TOKEN'))
     if initial['status']!='manifest-qualified':
         if operation=='preflight':
-            from job_app_route_probe import check_source
+            from job_app_release import runner_ack
+            receipt=runner_ack(Path.home()/'.config/mcp-control-plane/pi5-02-preflight')
             return {**initial,'github_owner_approval_rule':env_review,
-                    'legacy_route_diagnostic':check_source()}
+                    'runner_transport':receipt}
         return {**initial,'github_owner_approval_rule':env_review}
     if not env_review and operation!='preflight':
         return {'status':'prerequisites-blocked','github_owner_approval_rule':False}

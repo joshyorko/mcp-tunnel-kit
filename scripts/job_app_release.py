@@ -233,3 +233,58 @@ def github_protection(token):
         return protected(load(endpoint), load(endpoint + "/deployment-branch-policies?per_page=20"))
     except (OSError, TimeoutError, ValueError):
         return False
+
+
+def runner_ack(directory, *, run=subprocess.run):
+    """Check the independently provisioned ACK-only identity, not deploy authority."""
+    from ipaddress import IPv4Address, IPv4Network
+    import shlex
+
+    directory = Path(directory)
+    reader = ForcedSSH(directory)
+    try:
+        if not directory.is_absolute() or directory.is_symlink():
+            raise ValueError
+        info = directory.stat()
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError
+        config = {}
+        for line in reader._read("ssh_config").decode("ascii").splitlines():
+            fields = shlex.split(line, comments=True)
+            if fields and fields[0].lower() in {"host", "hostname", "user"}:
+                if len(fields) != 2 or fields[0].lower() in config:
+                    raise ValueError
+                config[fields[0].lower()] = fields[1]
+        if config.get("host") != "pi5-02-preflight" or config.get("user") != "pi5-preflight":
+            raise ValueError
+        host = config.get("hostname")
+        ip = IPv4Address(host)
+        if str(ip) != host or not any(ip in IPv4Network(network) for network in
+                                     ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise ValueError
+        reader._read("id_ed25519")
+        host_key = reader._read("known_hosts").decode("ascii").split()
+        if len(host_key) != 3 or host_key[:2] != [host, "ssh-ed25519"]:
+            raise ValueError
+        base64.b64decode(host_key[2], validate=True)
+    except FileNotFoundError:
+        return {"status": "preflight-files-missing"}
+    except (OSError, ValueError, UnicodeError, TypeError):
+        return {"status": "preflight-files-invalid"}
+    # Do not execute any ProxyCommand, Include, remote command or other
+    # directive from the installed client file. Use only pinned host data
+    # from the authorized per-host profile with this fixed ACK protocol.
+    args = ["ssh", "-F", "/dev/null", "-nT", "-i", str(directory / "id_ed25519"),
+            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
+            "-o", "GlobalKnownHostsFile=/dev/null", "-o", "ConnectTimeout=6",
+            "-o", "UserKnownHostsFile=" + str(directory / "known_hosts"),
+            "pi5-preflight@" + host, "preflight"]
+    try:
+        result = run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {"status": "ack-not-verified"}
+    if result.returncode == 0 and result.stdout == b"PI5-02-PREFLIGHT-OK\n":
+        return {"status": "verified-ack-only"}
+    return {"status": "ack-not-verified"}
