@@ -56,8 +56,11 @@ class RedeployPinnedExecutor(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'verification'):
             self.attempt()
 
-    def test_existing_catalog_failure_does_not_mutate(self):
-        self.current['identity'] = 'drifted'
-        with self.assertRaisesRegex(ValueError, 'identity'):
+    def test_preserves_live_identity_even_if_deploy_receipt_predates_app_registration(self):
+        self.current['identity'] = 'older'
+        self.assertTrue(self.attempt()['identity_preserved'])
+
+    def test_live_identity_change_does_not_report_success(self):
+        self.after['identity'] = 'different'
+        with self.assertRaisesRegex(RuntimeError, 'verification'):
             self.attempt()
-        self.assertEqual(self.kamal_calls, [])

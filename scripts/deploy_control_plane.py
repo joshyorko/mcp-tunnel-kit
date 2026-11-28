@@ -1751,8 +1751,8 @@ def redeploy_pinned_executor(directory):
             or current['manifest']['images']['executor'] != pin):
         raise ValueError('The checked-in and recorded Executor must both be the working pin')
     before=remote('executor-snapshot-without-cas')
-    if before['identity'] != current['identity']:
-        raise ValueError('Executor identity differs from its recorded generation')
+    if not isinstance(before.get('identity'),str) or not before['identity']:
+        raise ValueError('Live Executor identity could not be verified')
     expected=remote('executor-image-check',pin)['image_id']
     if before['inventory']['executor']['image'] != expected:
         raise ValueError('Live Executor is not the working pinned image; no version switch attempted')
