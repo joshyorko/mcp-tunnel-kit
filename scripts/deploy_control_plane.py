@@ -40,6 +40,10 @@ LOCAL_CONFIGURED=False
 HOST=None
 ORDER=('executor','schema-proxy','cas','tunnel')
 MEMORYD_ORDER=('memoryd','memoryd-mcp')
+PINNED_WORKING_EXECUTOR={
+    'repository':'ghcr.io/usefulsoftwareco/executor-selfhost:2.0.0-beta.12',
+    'digest':'sha256:89a2b829150d01bc26305f844159ca8064ea8a4ace047490d09b6a3c8bdcf600',
+}
 MEMORYD_RELEASE_BINARY_SHA256={
     '6bd47e96dc225b88e5bf4eb0d45ef68eaec4df0e1582a0ad62b1930c459110e6',
     'e6030a46216ab0c811a0d8fd937fa54132891469a60300ec64bc07f36996eb3f',
@@ -322,13 +326,13 @@ def memoryd_rollout_recovery_lock(rollout_id):
 _PROFILE_POLICY = object()
 
 
-def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=None,coordination_policy_dir=_PROFILE_POLICY):
+def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=None,coordination_policy_dir=_PROFILE_POLICY,cas_retired=False):
     selected = profile()
     if coordination_policy_dir is not _PROFILE_POLICY:
         selected.pop('cas_coordination_policy_dir', None)
         if coordination_policy_dir is not None:
             selected['cas_coordination_policy_dir'] = coordination_policy_dir
-    p=Path(directory)/'deploy.yml';p.write_text(render(selected,manifest,allow_memoryd_mcp=allow_memoryd_mcp,memoryd_recovery=memoryd_recovery));p.chmod(0o600);return p
+    p=Path(directory)/'deploy.yml';p.write_text(render(selected,manifest,allow_memoryd_mcp=allow_memoryd_mcp,memoryd_recovery=memoryd_recovery,cas_retired=cas_retired));p.chmod(0o600);return p
 
 
 def native_codex_tuple(args, *, require_valid=True):
@@ -1737,6 +1741,39 @@ def rotate_tunnel_key(key, current, directory, native_tuple):
         raise RuntimeError('Tunnel key rotation failed; original key and running state restored') from None
 
 
+def redeploy_pinned_executor(directory):
+    """Replace only the already-live known beta.12 image, without migration."""
+    defaults=json.loads((ROOT/'config/deploy-images.json').read_text())
+    current=remote('current')
+    pin=defaults['images']['executor']
+    if (pin != PINNED_WORKING_EXECUTOR or not current
+            or current['authority'] != 'kamal'
+            or current['manifest']['images']['executor'] != pin):
+        raise ValueError('The checked-in and recorded Executor must both be the working pin')
+    before=remote('executor-snapshot-without-cas')
+    if before['identity'] != current['identity']:
+        raise ValueError('Executor identity differs from its recorded generation')
+    expected=remote('executor-image-check',pin)['image_id']
+    if before['inventory']['executor']['image'] != expected:
+        raise ValueError('Live Executor is not the working pinned image; no version switch attempted')
+    # Existing authenticated reads must pass before any restart.
+    smoke(None)
+    config=configuration(directory,current['manifest'],cas_retired=True)
+    kamal(config,'reboot','executor')
+    remote('wait',{'owner':'kamal','service':'executor'})
+    after=remote('executor-snapshot-without-cas')
+    old=before['inventory']
+    new=after['inventory']
+    if (after['identity'] != before['identity'] or new['executor']['image'] != expected
+            or new['executor']['container_id'] == old['executor']['container_id']
+            or any(new[service] != old[service] for service in ('schema-proxy','tunnel'))):
+        raise RuntimeError('Pinned Executor post-redeploy verification failed')
+    result=smoke(None)
+    return {'operation':'executor-redeploy-pinned','status':'redeployed',
+            'version':'2.0.0-beta.12','digest':pin['digest'],'identity_preserved':True,
+            'only_executor_replaced':True,'smoke':result}
+
+
 def execute(args):
     tunnel_api_key = getattr(args, 'tunnel_api_key', None)
     if args.operation == 'deploy' and not hasattr(args, 'tunnel_api_key'):
@@ -1764,7 +1801,7 @@ def execute(args):
         configure_instance(getattr(args,'instance_profile',None) or os.environ.get('KAMAL_INSTANCE_PROFILE',DEFAULT_INSTANCE_PROFILE))
     coordination_policy_override(getattr(args, 'cas_coordination_policy_dir', None))
     trusted_context(os.environ,args.local,args.operation)
-    if args.operation in ('adopt','deploy','rollback') and not args.approve_full_stack:raise ValueError('Explicit full-stack approval input required')
+    if args.operation in ('adopt','deploy','rollback','executor-redeploy-pinned') and not args.approve_full_stack:raise ValueError('Explicit full-stack approval input required')
     sha=os.environ.get('GITHUB_SHA') or subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     rollout_recovery=('memoryd-rollout-reconcile','memoryd-rollout-abort','memoryd-rollout-complete')
     if args.operation in (*rollout_recovery,'memoryd-rollout-release'):
@@ -1777,6 +1814,8 @@ def execute(args):
     with lock(), tempfile.TemporaryDirectory(prefix='mcp-kamal-') as directory:
         if args.operation == 'executor-preflight':
             return remote('executor-inventory')
+        if args.operation == 'executor-redeploy-pinned':
+            return redeploy_pinned_executor(directory)
         if args.operation == 'deploy':
             native_tuple = resolve_native_acceptance(native_tuple)
         if args.operation=='memoryd-rollout-release':
@@ -2028,7 +2067,7 @@ def execute(args):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('operation',choices=('executor-preflight','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-scope-rebind-check','devsy-scope-rebind','preflight','status','native-reconcile','memoryd','memoryd-transfer','memoryd-network','memoryd-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','adopt','cas','deploy','rollback','devsy-check','devsy-apply','devsy-rollback','devsy-tap-reconcile-check','devsy-tap-reconcile','devsy-tap-rollback-check','devsy-tap-rollback'));p.add_argument('--approve-bridge-kubectl-path',action='store_true');p.add_argument('--approve-scope-binding-rebind',action='store_true');p.add_argument('--approve-full-stack',action='store_true');p.add_argument('--approve-host-devsy-apply',action='store_true');p.add_argument('--approve-host-devsy-rollback',action='store_true');p.add_argument('--approve-host-tap-reconciliation',action='store_true');p.add_argument('--approve-host-tap-rollback',action='store_true');p.add_argument('--tap-reconciliation-run-id',default=os.environ.get('TAP_RECONCILIATION_RUN_ID'));p.add_argument('--tap-reconciliation-run-attempt',default=os.environ.get('TAP_RECONCILIATION_RUN_ATTEMPT'));p.add_argument('--instance-profile',help='Absolute path to an owned mode-0600 private instance profile');p.add_argument('--native-target',default=os.environ.get('NATIVE_TARGET'));p.add_argument('--native-cwd',default=os.environ.get('NATIVE_CWD'));p.add_argument('--native-thread-id',default=os.environ.get('NATIVE_THREAD_ID'));p.add_argument('--local',action='store_true',help='Approved Pi break-glass, or bin/kamal with explicit private local config')
+    p=argparse.ArgumentParser();p.add_argument('operation',choices=('executor-preflight','executor-redeploy-pinned','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-scope-rebind-check','devsy-scope-rebind','preflight','status','native-reconcile','memoryd','memoryd-transfer','memoryd-network','memoryd-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','adopt','cas','deploy','rollback','devsy-check','devsy-apply','devsy-rollback','devsy-tap-reconcile-check','devsy-tap-reconcile','devsy-tap-rollback-check','devsy-tap-rollback'));p.add_argument('--approve-bridge-kubectl-path',action='store_true');p.add_argument('--approve-scope-binding-rebind',action='store_true');p.add_argument('--approve-full-stack',action='store_true');p.add_argument('--approve-host-devsy-apply',action='store_true');p.add_argument('--approve-host-devsy-rollback',action='store_true');p.add_argument('--approve-host-tap-reconciliation',action='store_true');p.add_argument('--approve-host-tap-rollback',action='store_true');p.add_argument('--tap-reconciliation-run-id',default=os.environ.get('TAP_RECONCILIATION_RUN_ID'));p.add_argument('--tap-reconciliation-run-attempt',default=os.environ.get('TAP_RECONCILIATION_RUN_ATTEMPT'));p.add_argument('--instance-profile',help='Absolute path to an owned mode-0600 private instance profile');p.add_argument('--native-target',default=os.environ.get('NATIVE_TARGET'));p.add_argument('--native-cwd',default=os.environ.get('NATIVE_CWD'));p.add_argument('--native-thread-id',default=os.environ.get('NATIVE_THREAD_ID'));p.add_argument('--local',action='store_true',help='Approved Pi break-glass, or bin/kamal with explicit private local config')
     p.add_argument('--confirm-import-quiescent',action='store_true')
     p.add_argument('--approve-legacy-abandon',action='store_true')
     p.add_argument('--cas-coordination-policy-dir', help='Owner-selected private VM policy directory; no profile or credential rewrite')

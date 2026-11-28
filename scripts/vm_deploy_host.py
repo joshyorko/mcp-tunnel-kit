@@ -326,14 +326,33 @@ def identity(executor, *, exclude_memoryd=False, require_memoryd_absent=False, r
     return digest
 
 
-def snapshot():
+def snapshot(*, cas_retired=False):
     owner,groups,tunnels=inspect()
     for name in ('control-plane-api-key','control-plane-tunnel-id','executor-auth-header','executor-pat'): private(STATE/'secrets'/name)
     inventory={key:{'name':r['Name'].lstrip('/'),'container_id':r['Id'],'started_at':r['State']['StartedAt'],'state':r['State']['Status'],'health':r['State'].get('Health',{}).get('Status'),'image':r['Image'],'restart':r['HostConfig']['RestartPolicy']['Name']} for key,r in groups[owner].items() if r}
-    if set(inventory)!=set(NAMES[owner]): raise ValueError('Incomplete current control-plane inventory')
-    if any(r['health']!='healthy' for r in inventory.values()): raise ValueError('Current production health failed; do not stop it')
+    required = set(NAMES[owner])
+    if cas_retired:
+        if owner != 'kamal' or 'cas' in inventory:
+            raise ValueError('CAS retirement requires an absent CAS accessory under Kamal ownership')
+        required.remove('cas')
+    if set(inventory) != required: raise ValueError('Incomplete current control-plane inventory')
+    if any(r['health']!='healthy' or r['state']!='running' for r in inventory.values()): raise ValueError('Current production health failed; do not stop it')
     if len(tunnels)!=1: raise ValueError('Production tunnel count must be exactly one')
     return {'authority':owner,'inventory':inventory,'identity':identity(NAMES[owner]['executor']),'source_sha':run(['git','-C',str(ROOT),'rev-parse','HEAD']).decode().strip(),'tunnel_count':1}
+
+
+def executor_image_check(pin):
+    if (not isinstance(pin,dict) or set(pin) != {'repository','digest'}
+            or pin['repository'] != 'ghcr.io/usefulsoftwareco/executor-selfhost:2.0.0-beta.12'
+            or pin['digest'] != 'sha256:89a2b829150d01bc26305f844159ca8064ea8a4ace047490d09b6a3c8bdcf600'):
+        raise ValueError('Executor image check requires the exact working pin')
+    ref=pin['repository']+'@'+pin['digest']
+    rows=json.loads(run(['docker','image','inspect',ref]))
+    if (len(rows) != 1 or rows[0].get('Architecture') != 'amd64'
+            or rows[0].get('Os') != 'linux'
+            or not re.fullmatch(r'sha256:[a-f0-9]{64}',rows[0].get('Id',''))):
+        raise ValueError('Working pinned Executor image is unavailable locally')
+    return {'image_id':rows[0]['Id']}
 
 
 def status():
@@ -4576,7 +4595,7 @@ def main():
                         'devsy-tap-reconcile-plan','devsy-tap-reconcile',
                         'devsy-tap-rollback-plan','devsy-tap-rollback'):
         STORE.mkdir(mode=0o700,exist_ok=True)
-    data=json.load(sys.stdin) if action in ('native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
+    data=json.load(sys.stdin) if action in ('executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
     if action == 'backup':
         raw = sys.stdin.read()
         data = json.loads(raw) if raw else {}
@@ -4625,6 +4644,8 @@ def main():
                 for name, row in groups[owner].items()
             },
         }
+    elif action=='executor-snapshot-without-cas':result=snapshot(cas_retired=True)
+    elif action=='executor-image-check':result=executor_image_check(data)
     elif action=='snapshot':result=snapshot()
     elif action=='status':result=status()
     elif action=='native-drift':result=native_drift(data)

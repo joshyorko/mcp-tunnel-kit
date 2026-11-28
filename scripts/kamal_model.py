@@ -159,7 +159,7 @@ def _accessory(service, image, host, network, *, options=None, **values):
     return result
 
 
-def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None):
+def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None, cas_retired=False):
     """Return a Kamal config as JSON (valid YAML), with no secret contents."""
     profile = _validate_profile(profile)
     images = validate_manifest(manifest)
@@ -429,6 +429,8 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None):
             "memoryd-mcp": memoryd_mcp,
         },
     }
+    if cas_retired:
+        del config["accessories"]["cas"]
     return json.dumps(config, indent=2) + "\n"
 
 
