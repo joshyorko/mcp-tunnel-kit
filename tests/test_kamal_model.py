@@ -89,16 +89,21 @@ def test_memoryd_lifecycle_fixture_renderer_uses_disposable_volume_and_distinct_
     assert accessories["executor"]["image"] == baseline["executor"]["image"]
     assert accessories["executor"]["volumes"] == [name + "-executor:/app/data"]
     assert accessories["executor"]["network"] == name
+    assert accessories["executor"]["port"] == "127.0.0.1:14312:4312"
+    assert accessories["executor"]["env"]["clear"]["BETTER_AUTH_URL"] == "http://127.0.0.1:14312"
     assert json.loads(accessories["executor"]["env"]["clear"]["EXECUTOR_URL_ALLOW_HTTP_ORIGINS"]) == [
-        "http://172.30.86.1:8090",
+        "http://172.30.86.1:18090",
     ]
     backend = accessories["memoryd"]
     bridge = accessories["memoryd-mcp"]
     assert backend["image"] == fixture["backend_image"]
     assert fixture["volume"] + ":/data" in backend["volumes"]
     assert "codex-memoryd-data:/data" not in backend["volumes"]
-    assert backend["env"]["clear"]["CODEX_MEMORYD_BIND"] == "127.0.0.1:8787"
-    assert bridge["env"]["clear"]["CODEX_MEMORYD_MCP_BIND"] == baseline["memoryd-mcp"]["env"]["clear"]["CODEX_MEMORYD_MCP_BIND"]
+    assert backend["env"]["clear"]["CODEX_MEMORYD_BIND"] == "127.0.0.1:18787"
+    assert "127.0.0.1:18787/healthz" in backend["options"]["health-cmd"]
+    assert bridge["env"]["clear"]["CODEX_MEMORYD_URL"] == "http://127.0.0.1:18787"
+    assert bridge["env"]["clear"]["CODEX_MEMORYD_MCP_BIND"] == "172.30.86.1:18090"
+    assert "172.30.86.1:18090/healthz" in bridge["options"]["health-cmd"]
     credential_paths = {path for key, path in bridge["env"]["clear"].items() if key.endswith("_TOKEN_FILE")}
     assert len(credential_paths) == 4
     assert all(any(mount.endswith(":" + path + ":ro") for mount in bridge["volumes"]) for path in credential_paths)
@@ -131,6 +136,9 @@ def test_memoryd_lifecycle_fixture_renderer_uses_disposable_volume_and_distinct_
     rollback = json.loads(result.stdout)["accessories"]
     assert rollback["memoryd"]["image"] == prior["backend_image"]
     assert rollback["memoryd"]["volumes"] == [name + "-rollback:/data"]
+    assert rollback["memoryd"]["env"]["clear"]["CODEX_MEMORYD_BIND"] == "127.0.0.1:18787"
+    assert rollback["memoryd-mcp"]["env"]["clear"]["CODEX_MEMORYD_URL"] == "http://127.0.0.1:18787"
+    assert rollback["executor"]["port"] == "127.0.0.1:14312:4312"
     assert rollback["memoryd-mcp"]["image"] == prior["adapter_image"]
     assert len(rollback["memoryd-mcp"]["volumes"]) == 1
     assert prior["adapter_sha256"] in rollback["memoryd-mcp"]["volumes"][0]

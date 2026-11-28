@@ -118,7 +118,9 @@ v0.1.0 pin. For a disposable rehearsal, the Kamal renderer accepts a
 network must share the name `memoryd-fixture-<32 lowercase hex>` and use
 fixture SSH paths under `/tmp/<fixture-name>`. The model uses a separate
 Executor volume and renders only Executor beta.12, the daemon and the
-existing bridge. The daemon credential contract is tracked in
+existing bridge. Candidate and rollback use fixture listener ports 14312,
+18787 and 18090 for Executor, the daemon and the bridge respectively.
+The daemon credential contract is tracked in
 [MemoryD #278](https://github.com/joshyorko/codex-memoryd/issues/278).
 
 Before owner activation, capture and verify a v0.1.0 native backup. Rehearse

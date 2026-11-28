@@ -226,6 +226,9 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
             raise ValueError("MemoryD fixture requires an exact image, stage volume and rollback pin")
         memoryd_image = candidate
 
+    executor_host_port, daemon_port, bridge_port = (
+        (14312, 18787, 18090) if memoryd_lifecycle_fixture is not None else (4312, 8787, 8090)
+    )
     executor = _accessory(
         "mcp-control-plane-executor",
         images["executor"],
@@ -241,14 +244,14 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
             "health-start-period": "30s",
             "health-retries": 12,
         },
-        port="127.0.0.1:4312:4312",
+        port=f"127.0.0.1:{executor_host_port}:4312",
         env={
             "clear": {
                 "DO_NOT_TRACK": "1",
                 "EXECUTOR_DISABLE_ANALYTICS": "1",
                 "HOST": "0.0.0.0",
                 "PORT": "4312",
-                "BETTER_AUTH_URL": "http://127.0.0.1:4312",
+                "BETTER_AUTH_URL": f"http://127.0.0.1:{executor_host_port}",
                 "EXECUTOR_DATA_DIR": "/app/data",
                 "EXECUTOR_APPS_ALLOW_PRIVATE_FETCH": "true",
                 "EXECUTOR_URL_ALLOW_HTTP_ORIGINS": json.dumps(
@@ -388,7 +391,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
             "memory": "256m",
             "cpus": "0.5",
             "log-opt": "max-size=10m",
-            "health-cmd": "curl -fsS http://127.0.0.1:8787/healthz || exit 1",
+            "health-cmd": f"curl -fsS http://127.0.0.1:{daemon_port}/healthz || exit 1",
             "health-interval": "10s",
             "health-timeout": "3s",
             "health-start-period": "15s",
@@ -397,7 +400,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         env={
             "clear": {
                 "CODEX_MEMORYD_DB": "/data/memory.db",
-                "CODEX_MEMORYD_BIND": "127.0.0.1:8787",
+                "CODEX_MEMORYD_BIND": f"127.0.0.1:{daemon_port}",
                 "CODEX_MEMORYD_LOG": "info",
             }
         },
@@ -423,7 +426,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
                 "python3 -c \"import urllib.request; opener=urllib.request.build_opener("
                 "urllib.request.ProxyHandler({})); opener.open('http://"
                 + gateway
-                + ":8090/healthz',timeout=2).read()\""
+                + f":{bridge_port}/healthz',timeout=2).read()\""
             ),
             "health-interval": "10s",
             "health-timeout": "3s",
@@ -433,8 +436,8 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         cmd="/opt/tunnel-kit/codex_memoryd_mcp.py",
         env={
             "clear": {
-                "CODEX_MEMORYD_URL": "http://127.0.0.1:8787",
-                "CODEX_MEMORYD_MCP_BIND": f"{gateway}:8090",
+                "CODEX_MEMORYD_URL": f"http://127.0.0.1:{daemon_port}",
+                "CODEX_MEMORYD_MCP_BIND": f"{gateway}:{bridge_port}",
             }
         },
         volumes=[
@@ -509,7 +512,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         for name, accessory in config["accessories"].items():
             accessory["service"] = f"{host}-{name}"
         executor["volumes"] = [f"{host}-executor:/app/data"]
-        executor["env"]["clear"]["EXECUTOR_URL_ALLOW_HTTP_ORIGINS"] = json.dumps([f"http://{gateway}:8090"])
+        executor["env"]["clear"]["EXECUTOR_URL_ALLOW_HTTP_ORIGINS"] = json.dumps([f"http://{gateway}:{bridge_port}"])
     return json.dumps(config, indent=2) + "\n"
 
 
