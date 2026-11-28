@@ -179,7 +179,8 @@ def _accessory(service, image, host, network, *, options=None, **values):
 
 
 def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
-           cas_retired=False, job_app_origins=None, memoryd_writer=False):
+           cas_retired=False, job_app_origins=None, memoryd_writer=False,
+           memoryd_lifecycle_fixture=None):
     """Return a Kamal config as JSON (valid YAML), with no secret contents."""
     profile = _validate_profile(profile)
     images = validate_manifest(manifest)
@@ -204,6 +205,19 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         memoryd_image=memoryd_recovery['backend_image']
         memoryd_adapter=memoryd_recovery['adapter_sha256']
         memoryd_adapter_image=memoryd_recovery['adapter_image']
+
+    if memoryd_lifecycle_fixture is not None:
+        if (not _keys(memoryd_lifecycle_fixture, {"backend_image", "volume"})
+                or not allow_memoryd_mcp or not cas_retired
+                or memoryd_writer or memoryd_recovery is not None):
+            raise ValueError("MemoryD lifecycle requires an isolated fixture model")
+        candidate = memoryd_lifecycle_fixture["backend_image"]
+        volume = memoryd_lifecycle_fixture["volume"]
+        if (not isinstance(candidate, str) or candidate == _CODEX_MEMORYD_IMAGE
+                or not re.fullmatch(r"ghcr\.io/joshyorko/codex-memoryd@sha256:[a-f0-9]{64}", candidate)
+                or not isinstance(volume, str) or not re.fullmatch(r"memoryd-fixture-[a-f0-9]{32}", volume)):
+            raise ValueError("MemoryD fixture requires a candidate digest and a disposable volume")
+        memoryd_image = candidate
 
     executor = _accessory(
         "mcp-control-plane-executor",
@@ -427,6 +441,25 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         memoryd_mcp['env']['clear']['CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE'] = token_file
         memoryd_mcp['volumes'].append(f'{secret_dir}/memoryd-mcp-write-token:{token_file}:ro')
 
+    if memoryd_lifecycle_fixture is not None:
+        memoryd["volumes"] = [f"{volume}:/data"]
+        for key, filename in (
+            ("CODEX_MEMORYD_LIFECYCLE_TOKEN_FILE", "lifecycle"),
+            ("CODEX_MEMORYD_LIFECYCLE_APPLY_GRANT_FILE", "apply-grant"),
+        ):
+            path = f"/run/secrets/memoryd-{filename}"
+            memoryd["env"]["clear"][key] = path
+            memoryd["volumes"].append(f"{secret_dir}/memoryd-fixture/backend-{filename}:{path}:ro")
+        for key, filename in (
+            ("CODEX_MEMORYD_MCP_LIFECYCLE_TOKEN_FILE", "mcp-lifecycle"),
+            ("CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE", "mcp-apply"),
+            ("CODEX_MEMORYD_MCP_DAEMON_LIFECYCLE_TOKEN_FILE", "daemon-lifecycle"),
+            ("CODEX_MEMORYD_MCP_DAEMON_APPLY_TOKEN_FILE", "daemon-apply"),
+        ):
+            path = f"/run/secrets/memoryd-{filename}"
+            memoryd_mcp["env"]["clear"][key] = path
+            memoryd_mcp["volumes"].append(f"{secret_dir}/memoryd-fixture/{filename}:{path}:ro")
+
     config = {
         "service": "mcp-control-plane",
         "image": images["cas"],
@@ -467,9 +500,15 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
 def main():
     try:
         request = json.load(sys.stdin)
-        if not _keys(request, {"profile", "manifest"}):
+        if _keys(request, {"profile", "manifest", "memoryd_lifecycle_fixture"}):
+            sys.stdout.write(render(
+                request["profile"], request["manifest"],
+                cas_retired=True, memoryd_lifecycle_fixture=request["memoryd_lifecycle_fixture"],
+            ))
+        elif _keys(request, {"profile", "manifest"}):
+            sys.stdout.write(render(request["profile"], request["manifest"]))
+        else:
             _invalid()
-        sys.stdout.write(render(request["profile"], request["manifest"]))
         return 0
     except (OSError, TypeError, ValueError):
         print("invalid_kamal_deploy_model", file=sys.stderr)

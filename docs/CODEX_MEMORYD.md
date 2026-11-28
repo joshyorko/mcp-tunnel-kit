@@ -86,6 +86,51 @@ a disposable loopback database. CI downloads it automatically. For a local run,
 set `MEMORYD_V010_BINARY` to that unpacked release binary before running
 `pytest tests/test_memoryd_v010_contract.py`. Without it, the test is skipped.
 
+## Native lifecycle candidate
+
+The source candidate for [#88](https://github.com/joshyorko/mcp-tunnel-kit/issues/88)
+adds two disabled-by-default surfaces to the existing bridge origin.
+
+| Endpoint | Catalog | Credential files |
+| --- | --- | --- |
+| `/mcp/lifecycle` | `memory_create`, `memory_conclude`, `memory_checkpoint`, `dream_status`, `dream_preview`, `dream_get` | `CODEX_MEMORYD_MCP_LIFECYCLE_TOKEN_FILE`, `CODEX_MEMORYD_MCP_DAEMON_LIFECYCLE_TOKEN_FILE` |
+| `/mcp/lifecycle/apply` | `dream_apply` | `CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE`, `CODEX_MEMORYD_MCP_DAEMON_APPLY_TOKEN_FILE` |
+
+Each pair uses distinct tokens. Executor sends the first token via its
+authenticated app account as `X-API-Key`. The bridge uses the second as a
+bearer to the numeric-loopback daemon. Existing file ownership and mode rules
+apply. The bridge injects its fixed profile and workspace and exposes no
+generic daemon call. Preserve an operation ID when retrying the exact native
+write. Search and recall use the existing read app.
+
+Before allowing an apply, the daemon must validate a separate operator grant
+for the exact profile, workspace, proposal ID and digest. The apply app
+credential confers access to request the tool. Keep the daemon grant outside
+Executor, including its tool input and approval UI. The daemon must check the
+grant for replay as well as first apply. Keep the protected proposal-bound
+grant mandatory regardless of Executor's approval UI.
+
+The bridge tests run its real HTTP entry point against a synthetic daemon.
+The production renderer and recovery entry points retain the released
+v0.1.0 pin. For a disposable rehearsal, the Kamal renderer accepts a
+`memoryd_lifecycle_fixture` object with an immutable candidate
+`backend_image` and a `memoryd-fixture-<32 lowercase hex>` volume name.
+Use a separate fixture host profile and disposable Executor state. Only the
+fixture volume is mounted into the candidate daemon. Keep the note-only
+writer off. The daemon credential contract is tracked in
+[MemoryD #278](https://github.com/joshyorko/codex-memoryd/issues/278).
+
+Before owner activation, capture and verify a v0.1.0 native backup. Rehearse
+restoring it into a fresh fixture volume, then start the digest-pinned
+candidate and compare scoped reads before enabling fixture writes. Verify the
+existing read app ID and URL, beta.12 account association, denial through
+alternate calls, exact approval, and restart replay. Stop the candidate
+before rollback. Restore the verified pre-upgrade backup onto a fresh fixture
+volume and start the pinned v0.1.0 image with the prior read-only adapter.
+Keep both backup and migrated copies for reconciliation. The old daemon must
+never open the migrated database, and rollback discards writes after the
+backup point unless reconciled separately.
+
 ## Managed service wiring
 
 `compose.memoryd.yaml` is an opt-in overlay; it is not part of the default

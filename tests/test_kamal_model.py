@@ -64,6 +64,43 @@ def rendered(profile_value=None, manifest_value=None):
     )
 
 
+def test_memoryd_lifecycle_fixture_renderer_uses_disposable_volume_and_distinct_mounts():
+    fixture = {
+        "backend_image": "ghcr.io/joshyorko/codex-memoryd@sha256:" + "f" * 64,
+        "volume": "memoryd-fixture-" + "a" * 32,
+    }
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "kamal_model.py")],
+        input=json.dumps({"profile": profile(), "manifest": manifest(), "memoryd_lifecycle_fixture": fixture}),
+        text=True, capture_output=True, check=True,
+    )
+    accessories = json.loads(result.stdout)["accessories"]
+    baseline = rendered()["accessories"]
+    assert "cas" not in accessories
+    assert accessories["executor"] == baseline["executor"]
+    assert accessories["tunnel"] == baseline["tunnel"]
+    backend = accessories["memoryd"]
+    bridge = accessories["memoryd-mcp"]
+    assert backend["image"] == fixture["backend_image"]
+    assert fixture["volume"] + ":/data" in backend["volumes"]
+    assert "codex-memoryd-data:/data" not in backend["volumes"]
+    assert backend["env"]["clear"]["CODEX_MEMORYD_BIND"] == "127.0.0.1:8787"
+    assert bridge["env"]["clear"]["CODEX_MEMORYD_MCP_BIND"] == baseline["memoryd-mcp"]["env"]["clear"]["CODEX_MEMORYD_MCP_BIND"]
+    credential_paths = {path for key, path in bridge["env"]["clear"].items() if key.endswith("_TOKEN_FILE")}
+    assert len(credential_paths) == 4
+    assert all(any(mount.endswith(":" + path + ":ro") for mount in bridge["volumes"]) for path in credential_paths)
+    assert "CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE" not in bridge["env"]["clear"]
+    assert baseline["memoryd"]["volumes"] == ["codex-memoryd-data:/data"]
+    assert len(baseline["memoryd-mcp"]["volumes"]) == 1
+    for invalid in ({"volume": "codex-memoryd-data"}, {"backend_image": "ghcr.io/joshyorko/codex-memoryd:latest"}):
+        with pytest.raises(ValueError, match="candidate digest"):
+            kamal_model.render(profile(), manifest(), cas_retired=True,
+                               memoryd_lifecycle_fixture={**fixture, **invalid})
+    with pytest.raises(ValueError, match="isolated fixture"):
+        kamal_model.render(profile(), manifest(), cas_retired=True,
+                           memoryd_lifecycle_fixture=fixture, memoryd_writer=True)
+
+
 def test_accessory_model_keeps_private_control_plane_topology_and_order():
     config = rendered()
 
