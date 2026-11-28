@@ -202,6 +202,18 @@ class McpContractTests(unittest.TestCase):
                 with self.assertRaises(HTTPError) as error:
                     urlopen(request, timeout=2)
                 self.assertEqual(error.exception.code, 401)
+            malformed = Request(
+                origin,
+                data=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                 "params": {"name": "memory_write",
+                                            "arguments": {"note": "invalid key"}}}).encode(),
+                headers={"X-API-Key": "t" * 47 + "\xe9",
+                         "Content-Type": "application/json",
+                         "Accept": "application/json, text/event-stream"},
+            )
+            with self.assertRaises(HTTPError) as error:
+                urlopen(malformed, timeout=2)
+            self.assertEqual(error.exception.code, 401)
             self.assertEqual(server.backend.calls, [])
             request = Request(origin, data=json.dumps({"jsonrpc": "2.0", "id": 2,
                                "method": "tools/list", "params": {}}).encode(),

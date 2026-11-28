@@ -335,7 +335,8 @@ class McpHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            if not secrets.compare_digest(self.headers.get("X-API-Key", ""), self.server.write_token):
+            supplied_token = self.headers.get("X-API-Key", "")
+            if not supplied_token.isascii() or not secrets.compare_digest(supplied_token, self.server.write_token):
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", "ApiKey")
                 self.send_header("Content-Length", "0")
