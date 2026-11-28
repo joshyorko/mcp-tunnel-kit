@@ -1,0 +1,91 @@
+# Job apps on the control plane
+
+Pi 5-02 runs the apps. Pi 5-01's protected Actions runner orchestrates.
+Executor stays on the Kamal VM on beta.12. Pi 4 is never a deployment target.
+The app repos own their native ARM64 builds, runtime contracts and qualification.
+This repo owns the release pin and coordinated deployment.
+
+1. Qualify the exact native ARM64 app sources. Lock full OCI digests and
+   exact qualification receipts, not mutable tags. Null lock values are
+   delivery blockers. Tracker's synthetic archive is not its live image.
+2. Preflight the fixed Pi target via a dedicated forced-command SSH identity
+   tied to an owner-verified host pin. Preflight the VM independently over
+   existing Kamal trust. A successful diagnostic can still report missing
+   prerequisites; it is not a deploy.
+3. Verify that deployment will reuse the actual existing app projects,
+   databases, state mounts, keys and compatible schema. Apply only the two
+   qualified images under the protected workflow lock and target-local lock.
+   Never delete volumes, recreate databases, or run live setup or seeding.
+4. Reuse the existing tailnet with exact private TCP Serve mappings for the
+   two Pi loopback listeners. Verify the VM is allowed, an unrelated peer is
+   denied, the effective policy has no broader allow, and there is no Funnel.
+   The VM adapters on their fixed Docker gateway ports enforce distinct bearer
+   credentials and narrow tool catalogs. No new network tunnel or public ingress.
+5. Reuse the filtered private bridge from #79/#80. Tracker keeps the original
+   authentication path and uses a short-lived read-only app credential on the
+   new path. The Easy Apply upstream key is separate. Only each bridge's own
+   inbound token goes into its Executor provider account. Keep all credentials
+   out of Git, logs and deployment receipts.
+6. Render the two approved origins from the real Kamal generator. On any
+   same-version Executor restart, verify the working pin, control-plane
+   identity, and retained apps and Devsy/MemoryD reads. Do not revive CAS.
+7. Accept only after authenticated Executor discovery and bounded safe calls:
+   one Tracker read, Easy Apply status/results on a never-created ID, and
+   denied out-of-scope requests. No real LinkedIn search, login or submission.
+   Live acceptance is separate from transport checks or hosted test results.
+8. Compensate in reverse using only this generation's recorded previous
+   state. Keep failed journals for controlled recovery. A recovery with
+   absent containers must first prove existing state; recovery is not a
+   volume restore or a database rewrite.
+
+Before live use, verify the existing GitHub environment restriction and owner
+review setting. Provision trusted runner SSH files, approved private package
+pull permissions, bridge/provider credentials and effective tailnet grants
+once, using owner-protected stores. App lifecycle configuration belongs in
+versioned deployment machinery, not hand edits on the Pi.
+
+- Tracker PR #46: green recorded-client virtual-merge tests and exact-head
+  test archive are distinct from paired Pi acceptance and a production image.
+- Easy Apply PR #6: qualification, private image publication, Pi pull and
+  authenticated app use are distinct. A disabled archive workflow is not a release.
+- #81/#82 beta.79 switches stay disabled. #83 is qualification, not activation.
+
+### One-time provisioning
+
+Use audited source bundles and file ownership, not direct edits to live
+application code. The deployment-only SSH identity is not an interactive
+account and is not in the Docker group. Put its public key in the configured
+root-owned authorized keys file restricted to the verified runner source
+address with the OpenSSH restrict option. Pin the already-verified target
+ED25519 host key on the runner; never accept an unknown key during deploy.
+Validate the versioned sshd/sudoers templates before installing and test that
+both an unauthorized key and a shell request are refused.
+
+The runner holds the deployment identity, public host pin and target address
+in a separate owner-only job-apps directory next to the existing Kamal
+configuration. The target-only forced command and its module dependencies
+are root-owned and never modified by SSH request content. Retain the reviewed
+host profile and configuration separately from live secrets. The first
+Tracker lifecycle requires an adoption rehearsal: the current web service
+is a standalone Docker container rather than a Compose project, uses
+existing local bind paths and Pi 4, and cannot be converted by guessing a
+Compose project or starting a parallel writer. Easy Apply reuses the
+already-existing named state volume under its existing Compose project.
+
+### Current rollout interlocks
+
+Only the diagnostic and preflight are exposed for dispatch while this source
+is under review. The checked-in image lock is intentionally empty; the target
+also refuses mutation until a reviewed adoption of the standalone Tracker
+container is rehearsed with the exact bind paths, Rails environment, UID/GID,
+and Pi 4 namespace. An older workspace bind must not shadow the immutable
+Rails image; preserve the old container stopped alongside the new release so
+rollback can recover it without creating a second writer.
+
+There is no live app registration or routing proof yet. The VM's runtime
+preflight expects the verified private source/account receipt; the source
+registration and account-setup helpers are not invoked by the deployment
+controller in this draft. Tailnet intent and its fixtures are not evidence of
+live access policy. Do not set an approval flag or expose a deploy/recover
+button to bypass those interlocks. No operator should install these templates
+on the current hosts based on this draft alone.

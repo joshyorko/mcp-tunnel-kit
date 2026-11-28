@@ -162,6 +162,33 @@ def test_executor_origin_allowlist_adds_memoryd_only_for_opt_in_and_can_restore_
     assert restored == ["http://172.30.86.1:8088", "http://172.30.86.1:8089"]
 
 
+def test_executor_job_app_origins_are_opt_in_and_bound_to_fixed_private_gateway_ports():
+    selected = {
+        "tracker": "http://172.30.86.1:8091",
+        "easy_apply": "http://172.30.86.1:8092",
+    }
+    config = json.loads(kamal_model.render(profile(), manifest(), job_app_origins=selected))
+    origins = json.loads(config["accessories"]["executor"]["env"]["clear"]["EXECUTOR_URL_ALLOW_HTTP_ORIGINS"])
+    assert origins == [
+        "http://172.30.86.1:8088",
+        "http://172.30.86.1:8089",
+        "http://172.30.86.1:8090",
+        "http://172.30.86.1:8091",
+        "http://172.30.86.1:8092",
+    ]
+
+
+@pytest.mark.parametrize("origins", [
+    {"tracker": "http://172.30.86.1:8091"},
+    {"tracker": "http://172.30.86.1:8091", "easy_apply": "http://attacker.invalid:8092"},
+    {"tracker": "http://172.30.86.2:8091", "easy_apply": "http://172.30.86.1:8092"},
+    {"tracker": "https://172.30.86.1:8091", "easy_apply": "http://172.30.86.1:8092"},
+])
+def test_executor_rejects_unrecognized_or_noncanonical_job_app_origins(origins):
+    with pytest.raises(ValueError, match="invalid_kamal_deploy_model"):
+        kamal_model.render(profile(), manifest(), job_app_origins=origins)
+
+
 def test_runner_ssh_uses_selected_key_without_agent_or_default_config():
     config = rendered()
 

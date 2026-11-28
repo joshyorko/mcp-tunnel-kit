@@ -183,7 +183,7 @@ def lock():
 
 def remote_source():
     bootstrap='import sys,types\n'
-    for name in ('instance_profile','coordination_policy','prepare_recovery_generation','devsy_vm_bootstrap','scope_binding_rebind','bridge_kubectl_path','compose_control','native_drift','job_app_route_probe'):
+    for name in ('instance_profile','coordination_policy','prepare_recovery_generation','devsy_vm_bootstrap','scope_binding_rebind','bridge_kubectl_path','compose_control','native_drift','job_app_route_probe','job_app_executor','job_app_vm_runtime'):
         source=(ROOT/'scripts'/(name+'.py')).read_text()
         bootstrap+=('_module=types.ModuleType('+repr(name)+')\n'
                     +'_module.__file__='+repr(str(ROOT/'scripts'/(name+'.py')))+'\n'
@@ -324,15 +324,28 @@ def memoryd_rollout_recovery_lock(rollout_id):
 
 
 _PROFILE_POLICY = object()
+_JOB_ORIGINS_DEFAULT = object()
 
 
-def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=None,coordination_policy_dir=_PROFILE_POLICY,cas_retired=False):
+def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=None,coordination_policy_dir=_PROFILE_POLICY,cas_retired=False,job_app_origins=_JOB_ORIGINS_DEFAULT):
     selected = profile()
     if coordination_policy_dir is not _PROFILE_POLICY:
         selected.pop('cas_coordination_policy_dir', None)
         if coordination_policy_dir is not None:
             selected['cas_coordination_policy_dir'] = coordination_policy_dir
-    p=Path(directory)/'deploy.yml';p.write_text(render(selected,manifest,allow_memoryd_mcp=allow_memoryd_mcp,memoryd_recovery=memoryd_recovery,cas_retired=cas_retired));p.chmod(0o600);return p
+    if job_app_origins is _JOB_ORIGINS_DEFAULT:
+        from job_app_release import qualify
+        release=json.loads((ROOT/'config/job-app-release.json').read_text())
+        job_app_origins=None
+        if qualify(release)['status']=='manifest-qualified':
+            desired=remote('job-app-origin-policy')
+            if desired.get('enabled') is True:
+                gateway=selected['network']['gateway']
+                job_app_origins={'tracker':f'http://{gateway}:8091','easy_apply':f'http://{gateway}:8092'}
+    params = dict(allow_memoryd_mcp=allow_memoryd_mcp, memoryd_recovery=memoryd_recovery, cas_retired=cas_retired)
+    if job_app_origins is not None:
+        params['job_app_origins'] = job_app_origins
+    p=Path(directory)/'deploy.yml';p.write_text(render(selected,manifest,**params));p.chmod(0o600);return p
 
 
 def native_codex_tuple(args, *, require_valid=True):
@@ -1774,6 +1787,70 @@ def redeploy_pinned_executor(directory):
             'only_executor_replaced':True,'smoke':result}
 
 
+
+def job_apps_workflow(operation, directory):
+    """The protected runner holds the existing VM deployment lock."""
+    from job_app_release import ForcedSSH, github_protection, operate, qualify
+    lock_manifest=json.loads((ROOT/'config/job-app-release.json').read_text())
+    initial=qualify(lock_manifest)
+    env_review=github_protection(os.environ.get('JOB_APPS_GITHUB_TOKEN'))
+    if initial['status']!='manifest-qualified':
+        if operation=='preflight':
+            from job_app_route_probe import check_source
+            return {**initial,'github_owner_approval_rule':env_review,
+                    'legacy_route_diagnostic':check_source()}
+        return {**initial,'github_owner_approval_rule':env_review}
+    if not env_review and operation!='preflight':
+        return {'status':'prerequisites-blocked','github_owner_approval_rule':False}
+    if operation=='preflight':
+        operation='check'
+    pi=ForcedSSH(DEFAULT_SSH.parent/'job-apps')
+    baseline={}
+    gateway=profile()['network']['gateway']
+    origins={'tracker':f'http://{gateway}:8091','easy_apply':f'http://{gateway}:8092'}
+
+    def reboot(candidate):
+        current=remote('current')
+        if not current or current.get('authority')!='kamal' or (
+                current['manifest']['images']['executor']!=PINNED_WORKING_EXECUTOR):
+            raise ValueError('Job app rollout requires the recorded working Executor pin')
+        before=remote('executor-snapshot-without-cas')
+        expected=remote('executor-image-check',PINNED_WORKING_EXECUTOR)['image_id']
+        if (not before.get('identity') or
+                before['inventory']['executor']['image']!=expected):
+            raise ValueError('Job app rollout requires the live working Executor pin')
+        if not baseline:
+            baseline.update(before)
+        config=configuration(directory,current['manifest'],cas_retired=True,job_app_origins=candidate)
+        kamal(config,'reboot','executor')
+        remote('wait',{'owner':'kamal','service':'executor'})
+        after=remote('executor-snapshot-without-cas')
+        if (after['identity']!=baseline['identity'] or
+                after['inventory']['executor']['image']!=expected or any(
+                    after['inventory'][x]!=baseline['inventory'][x] for x in ('schema-proxy','tunnel'))):
+            raise ValueError('Unrelated control plane identity or runtime changed')
+        smoke(None)
+
+    attempt=os.environ.get('GITHUB_RUN_ID','')+':'+os.environ.get('GITHUB_RUN_ATTEMPT','')
+
+    def vm(phase, request):
+        payload={'phase':phase,'generation':request['generation'],'attempt':attempt}
+        result=remote('job-app-runtime',payload)
+        if result.get('status')!='ready':
+            return result
+        if phase=='apply' and result.get('origins_enabled') is False:
+            # Record the attempt before the remote command; a lost response
+            # does not imply that Kamal did not change the container.
+            baseline.update(remote('executor-snapshot-without-cas'))
+            reboot(origins)
+        if phase=='rollback' and 'restore_origins_enabled' in result and (
+                result['restore_origins_enabled']!=result.get('origins_enabled')):
+            reboot(origins if result['restore_origins_enabled'] else None)
+            return remote('job-app-runtime',payload)
+        return result
+
+    return {**operate(operation,lock_manifest,pi=pi,vm=vm),'github_owner_approval_rule':env_review}
+
 def execute(args):
     tunnel_api_key = getattr(args, 'tunnel_api_key', None)
     if args.operation == 'deploy' and not hasattr(args, 'tunnel_api_key'):
@@ -1802,6 +1879,10 @@ def execute(args):
     coordination_policy_override(getattr(args, 'cas_coordination_policy_dir', None))
     trusted_context(os.environ,args.local,args.operation)
     if args.operation in ('adopt','deploy','rollback','executor-redeploy-pinned') and not args.approve_full_stack:raise ValueError('Explicit full-stack approval input required')
+    if args.operation in ('job-app-deploy','job-app-recover') and (
+            args.local or not args.approve_full_stack
+            or os.environ.get('JOB_APPS_ENVIRONMENT_APPROVED') != 'true'):
+        raise ValueError('Protected job app deployment approval is required')
     sha=os.environ.get('GITHUB_SHA') or subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
     rollout_recovery=('memoryd-rollout-reconcile','memoryd-rollout-abort','memoryd-rollout-complete')
     if args.operation in (*rollout_recovery,'memoryd-rollout-release'):
@@ -1815,6 +1896,11 @@ def execute(args):
         if args.operation == 'job-app-route-check':
             from job_app_route_probe import check_source
             return {'check_only':True,'runner':check_source(),'executor_vm':remote('job-app-route-check')}
+        if args.operation in ('job-app-preflight','job-app-deploy','job-app-recover'):
+            result = job_apps_workflow(args.operation.removeprefix('job-app-'), directory)
+            if args.operation != 'job-app-preflight' and result['status'] != 'accepted':
+                raise RuntimeError(json.dumps(result, sort_keys=True))
+            return result
         if args.operation == 'executor-preflight':
             return remote('executor-inventory')
         if args.operation == 'executor-redeploy-pinned':
@@ -2070,7 +2156,7 @@ def execute(args):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('operation',choices=('job-app-route-check','executor-preflight','executor-redeploy-pinned','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-scope-rebind-check','devsy-scope-rebind','preflight','status','native-reconcile','memoryd','memoryd-transfer','memoryd-network','memoryd-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','adopt','cas','deploy','rollback','devsy-check','devsy-apply','devsy-rollback','devsy-tap-reconcile-check','devsy-tap-reconcile','devsy-tap-rollback-check','devsy-tap-rollback'));p.add_argument('--approve-bridge-kubectl-path',action='store_true');p.add_argument('--approve-scope-binding-rebind',action='store_true');p.add_argument('--approve-full-stack',action='store_true');p.add_argument('--approve-host-devsy-apply',action='store_true');p.add_argument('--approve-host-devsy-rollback',action='store_true');p.add_argument('--approve-host-tap-reconciliation',action='store_true');p.add_argument('--approve-host-tap-rollback',action='store_true');p.add_argument('--tap-reconciliation-run-id',default=os.environ.get('TAP_RECONCILIATION_RUN_ID'));p.add_argument('--tap-reconciliation-run-attempt',default=os.environ.get('TAP_RECONCILIATION_RUN_ATTEMPT'));p.add_argument('--instance-profile',help='Absolute path to an owned mode-0600 private instance profile');p.add_argument('--native-target',default=os.environ.get('NATIVE_TARGET'));p.add_argument('--native-cwd',default=os.environ.get('NATIVE_CWD'));p.add_argument('--native-thread-id',default=os.environ.get('NATIVE_THREAD_ID'));p.add_argument('--local',action='store_true',help='Approved Pi break-glass, or bin/kamal with explicit private local config')
+    p=argparse.ArgumentParser();p.add_argument('operation',choices=('job-app-route-check','job-app-preflight','job-app-deploy','job-app-recover','executor-preflight','executor-redeploy-pinned','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-scope-rebind-check','devsy-scope-rebind','preflight','status','native-reconcile','memoryd','memoryd-transfer','memoryd-network','memoryd-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','adopt','cas','deploy','rollback','devsy-check','devsy-apply','devsy-rollback','devsy-tap-reconcile-check','devsy-tap-reconcile','devsy-tap-rollback-check','devsy-tap-rollback'));p.add_argument('--approve-bridge-kubectl-path',action='store_true');p.add_argument('--approve-scope-binding-rebind',action='store_true');p.add_argument('--approve-full-stack',action='store_true');p.add_argument('--approve-host-devsy-apply',action='store_true');p.add_argument('--approve-host-devsy-rollback',action='store_true');p.add_argument('--approve-host-tap-reconciliation',action='store_true');p.add_argument('--approve-host-tap-rollback',action='store_true');p.add_argument('--tap-reconciliation-run-id',default=os.environ.get('TAP_RECONCILIATION_RUN_ID'));p.add_argument('--tap-reconciliation-run-attempt',default=os.environ.get('TAP_RECONCILIATION_RUN_ATTEMPT'));p.add_argument('--instance-profile',help='Absolute path to an owned mode-0600 private instance profile');p.add_argument('--native-target',default=os.environ.get('NATIVE_TARGET'));p.add_argument('--native-cwd',default=os.environ.get('NATIVE_CWD'));p.add_argument('--native-thread-id',default=os.environ.get('NATIVE_THREAD_ID'));p.add_argument('--local',action='store_true',help='Approved Pi break-glass, or bin/kamal with explicit private local config')
     p.add_argument('--confirm-import-quiescent',action='store_true')
     p.add_argument('--approve-legacy-abandon',action='store_true')
     p.add_argument('--cas-coordination-policy-dir', help='Owner-selected private VM policy directory; no profile or credential rewrite')
