@@ -43,10 +43,43 @@ dependency. Its stateless Streamable HTTP endpoint is tested through the
 existing tunnel-kit MCP client. Keep that transport contract covered if the
 implementation changes.
 
-The adapter must expose only the three read-only memory tools, fix the
-profile/workspace boundary server-side, and treat retrieved memory as
-untrusted evidence. Keep administrative HTTP routes private and do not add a
-second tunnel client.
+The deployed `/mcp` adapter exposes only the three read-only memory tools,
+fixes the profile/workspace boundary server-side, and treats retrieved memory
+as untrusted evidence. Keep administrative HTTP routes private and do not add
+a second tunnel client.
+
+## Owner-only note writer (opt-in)
+
+The adapter's separate `/mcp/write` endpoint is disabled unless the deployment
+sets `CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE` to a mounted secret path (for example,
+`/run/secrets/memoryd-mcp-write-token`). The adapter runs as UID 1000, so the
+mounted token file must be a regular, non-symlink file owned by UID 1000 with
+mode `0400`, at most 128 bytes, containing one printable ASCII token of at least
+32 characters and an optional final newline. If the path is unset, the writer
+is disabled; if set but unsafe, the adapter fails closed at startup. The token
+is a secret, not a source/config value: provision matching values only as an
+Executor per-app API-key secret and this private runtime file. The Executor app
+must use its authenticated account router to send that value as `X-API-Key`.
+Never pass it as a tool argument, commit it, or put it in logs. `/mcp/write`
+returns 401 for unauthenticated initialization, discovery, and calls; it
+returns 503 while the writer is disabled. The existing `/mcp` read-only
+URL/catalog is unchanged.
+
+The write-only catalog contains exactly one tool, `memory_write`. It accepts a
+single note up to 1,400 characters and no profile, workspace, source path, or
+record ID. The bridge first submits the exact fixed-scope note to MemoryD's
+existing `/v1/sync/local-codex-memory` preview path; only a clean, nonempty
+policy preview is followed by apply of that same request. MemoryD's normal
+secret/injection screening, admission, provenance, and source/content hash
+deduplication remain authoritative. A deterministic content hash supplies the
+private note path and idempotency key, so identical retries are skipped and
+different notes use different paths rather than superseding one another. The
+response contains only a content digest and aggregate counts, not the note.
+
+This endpoint is **not deployed by this source change**. It must remain off
+until the authenticated Executor account binding and matching runtime secret
+are configured through the approved deployment path. Do not broaden the
+existing read app's permissions to make the writer work.
 
 The contract test runs the checksum-pinned Linux x86-64 v0.1.0 release against
 a disposable loopback database. CI downloads it automatically. For a local run,
