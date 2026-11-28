@@ -42,7 +42,7 @@ def require_preserved_owner_bindings(before, after, requirements, expected_subje
     apps = _index(before, 'apps', app_fields)
     if not apps or apps != _index(after, 'apps', app_fields):
         raise UpgradeProofError('Executor app identity or owner changed')
-    deployments = lambda inventory: {row['id']: row.get('activeDeployment')
+    deployments = lambda inventory: {row['id']: _text(row.get('activeDeployment'))
                                       for row in _records(inventory, 'apps')}
     if deployments(before) != deployments(after):
         raise UpgradeProofError('Executor active app deployment changed')
@@ -60,7 +60,7 @@ def require_preserved_owner_bindings(before, after, requirements, expected_subje
             raise UpgradeProofError('Legacy profile subject or app ownership is ambiguous')
         profiles.add(app)
         selected = profile.get('accounts')
-        if not isinstance(selected, dict):
+        if not isinstance(selected, dict) or not selected:
             raise UpgradeProofError('Legacy profile account selection is incomplete')
         for key, account_id in selected.items():
             _text(key)
@@ -69,6 +69,8 @@ def require_preserved_owner_bindings(before, after, requirements, expected_subje
                 raise UpgradeProofError('Selected legacy account is not in the authorized inventory')
             bindings[(app, key)] = account_id
 
+    if not bindings:
+        raise UpgradeProofError('Legacy account binding inventory is empty')
     if not isinstance(requirements, dict) or set(requirements) != set(bindings):
         raise UpgradeProofError('Migrated user requirement set differs from legacy bindings')
     observed_links = [(_text(row.get('app')), _text(row.get('account')))

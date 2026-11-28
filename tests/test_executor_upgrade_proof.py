@@ -25,6 +25,25 @@ class UpgradeProof(unittest.TestCase):
     def test_retains_existing_exact_binding(self):
         self.assertEqual(self.check(), 1)
 
+    def test_rejects_missing_active_deployment(self):
+        del self.before['apps'][0]['activeDeployment']
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_rejects_empty_profile_inventory(self):
+        self.before['profiles'] = []
+        self.after['links'] = []
+        self.requirements = {}
+        with self.assertRaises(ValueError):
+            self.check()
+
+    def test_rejects_empty_profile_selection(self):
+        self.before['profiles'][0]['accounts'] = {}
+        self.after['links'] = []
+        self.requirements = {}
+        with self.assertRaises(ValueError):
+            self.check()
+
     def test_account_id_alone_is_not_proof(self):
         self.after = deepcopy(self.after)
         self.after['accounts'][0]['owner'] = 'user:someone-else'

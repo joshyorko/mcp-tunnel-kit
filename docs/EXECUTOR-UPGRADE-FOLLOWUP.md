@@ -13,7 +13,9 @@ OAuth discovery support and SQLite WASM lab remain separate changes.
    the original volume untouched and the previous image ready.
 2. Verify the same app IDs, required tool paths, migrated account selections,
    and equivalent MCP connection/grant permissions on the copy. The initial
-   checker accepts only unambiguous owner-scoped, single-valued legacy bindings.
+   checker accepts only unambiguous owner-scoped, single-valued legacy bindings
+   with nonempty selections and explicit active deployment identities. Empty
+   profile inventories are not qualification evidence.
    Any app copy, ownership transfer, shared/multiple account, changed grant, or
    unsupported shape needs its own proof before promotion. Cover Devsy,
    MemoryD, and the retained SQLite WASM app where present. Keep private
