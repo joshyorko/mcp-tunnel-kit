@@ -4644,6 +4644,9 @@ def main():
                 for name, row in groups[owner].items()
             },
         }
+    elif action=='job-app-route-check':
+        from job_app_route_probe import check_source
+        result=check_source()
     elif action=='executor-snapshot-without-cas':result=snapshot(cas_retired=True)
     elif action=='executor-image-check':result=executor_image_check(data)
     elif action=='snapshot':result=snapshot()
