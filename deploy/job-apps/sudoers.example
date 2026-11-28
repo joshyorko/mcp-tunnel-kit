@@ -1,0 +1,3 @@
+# Review and install via visudo. The final "" requires zero arguments.
+# The wrapper and its Python modules are owned by root and never runner-writable.
+mcp-job-deploy ALL=(root) NOPASSWD: /usr/local/libexec/mcp-job-apps/lifecycle ""

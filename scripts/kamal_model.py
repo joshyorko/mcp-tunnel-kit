@@ -17,6 +17,7 @@ _CODEX_MEMORYD_IMAGE = (
     "ghcr.io/joshyorko/codex-memoryd@sha256:"
     "70465d5250f693d15408fe904d30e3035360d8a46ac6f1caea8c3660eac09996"
 )
+_JOB_APP_ORIGIN_PORTS = {"tracker": 8091, "easy_apply": 8092}
 
 
 def _memoryd_adapter_digest():
@@ -147,6 +148,24 @@ def _validate_profile(profile):
     return profile
 
 
+def validate_job_app_origins(gateway, origins):
+    """Accept only the two fixed app origins on this VM's private gateway.
+
+    The renderer never accepts arbitrary destinations: the Pi-side route must
+    already be provisioned separately, and these origins merely let Executor
+    fetch the explicitly named private MCP services through that route.
+    """
+    if origins is None:
+        return []
+    if not _keys(origins, set(_JOB_APP_ORIGIN_PORTS)):
+        _invalid()
+    expected = {name: f"http://{gateway}:{port}"
+                for name, port in _JOB_APP_ORIGIN_PORTS.items()}
+    if origins != expected:
+        _invalid()
+    return [expected[name] for name in _JOB_APP_ORIGIN_PORTS]
+
+
 def _accessory(service, image, host, network, *, options=None, **values):
     result = {
         "service": service,
@@ -159,7 +178,8 @@ def _accessory(service, image, host, network, *, options=None, **values):
     return result
 
 
-def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None, cas_retired=False):
+def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
+           cas_retired=False, job_app_origins=None):
     """Return a Kamal config as JSON (valid YAML), with no secret contents."""
     profile = _validate_profile(profile)
     images = validate_manifest(manifest)
@@ -169,6 +189,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None, 
     repo = profile["repo_dir"]
     network = profile["network"]["name"]
     gateway = profile["network"]["gateway"]
+    job_origins = validate_job_app_origins(gateway, job_app_origins)
     memoryd_image=_CODEX_MEMORYD_IMAGE
     memoryd_adapter=_memoryd_adapter_digest()
     memoryd_adapter_image=images['cas']
@@ -211,7 +232,11 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None, 
                 "EXECUTOR_APPS_ALLOW_PRIVATE_FETCH": "true",
                 "EXECUTOR_URL_ALLOW_HTTP_ORIGINS": json.dumps(
                     [f"http://{gateway}:8088", f"http://{gateway}:8089"]
-                    + ([f"http://{gateway}:8090"] if allow_memoryd_mcp else []),
+                    + ([f"http://{gateway}:8090"] if allow_memoryd_mcp else [])
+                    + job_origins,
+                    # App origins are exact, fixed ports on the existing VM
+                    # bridge. A separate provisioner owns their private routes.
+                    # No public or arbitrary HTTP origin can be injected.
                     separators=(",", ":"),
                 ),
             }

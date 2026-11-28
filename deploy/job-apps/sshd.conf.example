@@ -1,0 +1,12 @@
+# Optional owner-approved drop-in. Install only once the dedicated account,
+# root-owned key file and restricted lifecycle executable have been provisioned.
+Match User mcp-job-deploy
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PermitTTY no
+    PermitUserRC no
+    DisableForwarding yes
+    AuthorizedKeysFile /etc/ssh/authorized_keys/mcp-job-deploy
+    ForceCommand /usr/bin/sudo -n -- /usr/local/libexec/mcp-job-apps/lifecycle
+Match all

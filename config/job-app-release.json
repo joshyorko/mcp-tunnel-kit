@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "executor": "2.0.0-beta.12",
+  "target": "pi5-02",
+  "apps": {
+    "tracker": {
+      "repository": "ghcr.io/joshyorko/job-hunt-tracker",
+      "image_digest": null,
+      "source_revision": null,
+      "qualification_run": null,
+      "acceptance_run": null
+    },
+    "easy_apply": {
+      "repository": "ghcr.io/joshyorko/linkedin-easy-apply",
+      "image_digest": null,
+      "source_revision": null,
+      "qualification_run": null,
+      "acceptance_run": null
+    }
+  }
+}

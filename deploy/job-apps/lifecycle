@@ -1,0 +1,6 @@
+#!/bin/sh
+# Root-installed fixed wrapper. No remote argument, shell or env forwarding.
+set -eu
+test "$#" -eq 0
+exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
+  /usr/bin/python3 -I -c 'import sys; sys.path.insert(0, "/usr/local/libexec/mcp-job-apps"); from job_app_pi_lifecycle import main; raise SystemExit(main())'

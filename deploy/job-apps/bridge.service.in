@@ -1,0 +1,20 @@
+[Unit]
+Description=Private MCP job app bridge, @APP@
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@APP_DIR@
+ExecStart=@PYTHON@ @RELEASE_SCRIPT@ --config @APP_CONFIG@
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=default.target

@@ -6,7 +6,7 @@ on:
         description: Controlled operation (adopt is one-time Compose to Kamal handoff)
         type: choice
         default: preflight
-        options: [job-app-route-check, executor-preflight, executor-redeploy-pinned, onboard-native, remove-native, rename-native, devsy-bridge-path-check, devsy-bridge-path-apply, devsy-scope-rebind-check, devsy-scope-rebind, preflight, status, native-reconcile, devsy-check, devsy-apply, devsy-rollback, devsy-tap-reconcile-check, devsy-tap-reconcile, devsy-tap-rollback-check, devsy-tap-rollback, adopt, cas, deploy, rollback]
+        options: [job-app-route-check, job-app-preflight, executor-preflight, executor-redeploy-pinned, onboard-native, remove-native, rename-native, devsy-bridge-path-check, devsy-bridge-path-apply, devsy-scope-rebind-check, devsy-scope-rebind, preflight, status, native-reconcile, devsy-check, devsy-apply, devsy-rollback, devsy-tap-reconcile-check, devsy-tap-reconcile, devsy-tap-rollback-check, devsy-tap-rollback, adopt, cas, deploy, rollback]
         required: true
       native_name:
         description: Existing logical target to remove or rename
@@ -118,6 +118,7 @@ jobs:
           NATIVE_THREAD_ID: ${{ inputs.native_thread_id }}
           CAS_COORDINATION_POLICY_DIR: ${{ inputs.cas_coordination_policy_dir }}
           FULL_APPROVAL: ${{ inputs.approve_full_stack }}
+          JOB_APPS_GITHUB_TOKEN: ${{ startsWith(inputs.operation, 'job-app-') && github.token || '' }}
           BRIDGE_KUBECTL_PATH_APPROVAL: ${{ inputs.approve_bridge_kubectl_path }}
           SCOPE_BINDING_APPROVAL: ${{ inputs.approve_scope_binding_rebind }}
           HOST_DEVSY_APPLY_APPROVAL: ${{ inputs.approve_host_devsy_apply }}
@@ -130,6 +131,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${OPTIONAL_TUNNEL_API_KEY:-}" ]; then export CONTROL_PLANE_API_KEY="$OPTIONAL_TUNNEL_API_KEY"; fi
+          case "$OPERATION" in
+            job-app-deploy|job-app-recover) printf 'Job app mutation is not enabled\n' >&2; exit 1 ;;
+          esac
           args=("$OPERATION")
           if [ -n "$CAS_COORDINATION_POLICY_DIR" ]; then args+=(--cas-coordination-policy-dir "$CAS_COORDINATION_POLICY_DIR"); fi
           if [ "$FULL_APPROVAL" = true ]; then args+=(--approve-full-stack); fi
@@ -148,9 +152,9 @@ jobs:
           status=$?
           set -e
           if [ "$status" -ne 0 ]; then
-            if [ "$OPERATION" = cas ]; then
+            if [[ "$OPERATION" == cas || "$OPERATION" == job-app-* ]]; then
               {
-                printf '### CAS promotion or rollback result\n\n'
+                printf '### Blocked or failed deployment operation\n\n'
                 printf '```json\n'
                 cat "$RUNNER_TEMP/control-plane-error.json"
                 printf '\n```\n'
