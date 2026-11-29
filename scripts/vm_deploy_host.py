@@ -4603,7 +4603,7 @@ def job_app_origin_policy():
     if not receipt.exists() and not receipt.is_symlink():
         return {'enabled':False}
     row=json.loads(private(receipt))
-    if (not isinstance(row,dict) or set(row)!={'generation','attempt','before','phase'}
+    if (not isinstance(row,dict) or not {'generation','attempt','before','phase'} <= set(row) <= {'generation','attempt','before','phase','executor_baseline','http_origins'}
             or row['phase'] not in {'accepted','rolled-back'}
             or type(row['before']) is not bool
             or not re.fullmatch(r'[0-9a-f]{40}',str(row['generation']))):
@@ -4680,9 +4680,8 @@ def job_app_runtime(data):
     accepted.validate_bindings(binding,gateway)
     journal=root/'runtime.json'
     origins_receipt=root/'origins.json'
-    enabled=_job_app_origins_enabled(gateway)
     prior=json.loads(private(origins_receipt)) if origins_receipt.exists() else None
-    if prior is not None and (not isinstance(prior,dict) or set(prior)!={'generation','attempt','before','phase'}
+    if prior is not None and (not isinstance(prior,dict) or not {'generation','attempt','before','phase'} <= set(prior) <= {'generation','attempt','before','phase','executor_baseline','http_origins'}
                               or type(prior['before']) is not bool
                               or prior['phase'] not in {'pending','accepted','rolled-back'}
                               or not re.fullmatch(r'[0-9a-f]{40}',str(prior['generation']))):
@@ -4692,10 +4691,21 @@ def job_app_runtime(data):
     if (phase=='rollback' and prior and prior['phase']!='rolled-back'
             and (prior['generation'],prior['attempt'])!=(generation,attempt)):
         raise ValueError('Executor job origin rollback requires its original generation and attempt')
+    executor_down = False
+    if phase == 'rollback' and not prior:
+        return {'status':'ready'}
+    try:
+        enabled = _job_app_origins_enabled(gateway)
+    except ValueError:
+        if phase != 'rollback' or not prior or not isinstance(prior.get('executor_baseline'),dict):
+            raise
+        enabled = None
+        executor_down = True
     if phase=='apply':
         if (not prior or prior['generation']!=generation or prior['phase']=='rolled-back'
                 or prior['phase']=='accepted' and prior['attempt']!=attempt):
-            prior={'generation':generation,'attempt':attempt,'before':enabled,'phase':'pending'}
+            prior={'generation':generation,'attempt':attempt,'before':enabled,'phase':'pending',
+                   'executor_baseline':snapshot(cas_retired=True),'http_origins':_job_app_live_origins()}
             write(origins_receipt,prior)
         elif prior['phase']=='pending' and prior['attempt']!=attempt:
             prior={**prior,'attempt':attempt}
@@ -4721,6 +4731,9 @@ def job_app_runtime(data):
         write(origins_receipt,{**prior,'phase':'accepted'})
     if phase=='rollback' and prior and prior['generation']==generation and prior['attempt']==attempt:
         result['restore_origins_enabled']=prior['before']
+        if executor_down:
+            result['recovery_baseline']=prior['executor_baseline']
+            result['recovery_origins']=prior['http_origins']
         if enabled==prior['before']:
             write(origins_receipt,{**prior,'phase':'rolled-back'})
     return {**result,'origins_enabled':enabled}

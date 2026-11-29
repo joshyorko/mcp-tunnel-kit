@@ -1853,12 +1853,12 @@ def job_apps_workflow(operation, directory, *, route_attempt=None):
     gateway=profile()['network']['gateway']
     origins={'tracker':f'http://{gateway}:8091','easy_apply':f'http://{gateway}:8092'}
 
-    def executor_render(candidate):
+    def executor_render(candidate, recovery=None):
         current=remote('current')
         if not current or current.get('authority')!='kamal' or (
                 current['manifest']['images']['executor']!=PINNED_WORKING_EXECUTOR):
             raise ValueError('Job app rollout requires the recorded working Executor pin')
-        before=remote('executor-snapshot-without-cas')
+        before = recovery['recovery_baseline'] if recovery else remote('executor-snapshot-without-cas')
         expected=remote('executor-image-check',PINNED_WORKING_EXECUTOR)['image_id']
         if (not before.get('identity') or
                 before['inventory']['executor']['image']!=expected):
@@ -1869,13 +1869,17 @@ def job_apps_workflow(operation, directory, *, route_attempt=None):
         if route_attempt is not None:
             rendered = json.loads(config.read_text())
             origins_env = rendered['accessories']['executor']['env']['clear']['EXECUTOR_URL_ALLOW_HTTP_ORIGINS']
-            if remote('job-app-origins-compatible', json.loads(origins_env)) != {'compatible': True}:
-                raise ValueError('Unrelated Executor origins would change')
-            smoke(None)
+            if recovery:
+                if json.loads(origins_env) != recovery['recovery_origins']:
+                    raise ValueError('Rendered recovery origins differ from the journal')
+            else:
+                if remote('job-app-origins-compatible', json.loads(origins_env)) != {'compatible': True}:
+                    raise ValueError('Unrelated Executor origins would change')
+                smoke(None)
         return config, expected
 
-    def reboot(candidate):
-        config, expected = executor_render(candidate)
+    def reboot(candidate, recovery=None):
+        config, expected = executor_render(candidate, recovery)
         kamal(config,'reboot','executor')
         remote('wait',{'owner':'kamal','service':'executor'})
         after=remote('executor-snapshot-without-cas')
@@ -1901,7 +1905,8 @@ def job_apps_workflow(operation, directory, *, route_attempt=None):
             reboot(origins)
         if phase=='rollback' and 'restore_origins_enabled' in result and (
                 result['restore_origins_enabled']!=result.get('origins_enabled')):
-            reboot(origins if result['restore_origins_enabled'] else None)
+            reboot(origins if result['restore_origins_enabled'] else None,
+                   result if 'recovery_baseline' in result else None)
             return remote('job-app-runtime',payload)
         return result
 

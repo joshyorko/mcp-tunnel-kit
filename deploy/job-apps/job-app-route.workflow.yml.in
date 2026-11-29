@@ -17,7 +17,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: production-control-plane
+  group: mcp-control-plane-production
   cancel-in-progress: false
 jobs:
   route:
