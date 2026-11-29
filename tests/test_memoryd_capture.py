@@ -668,6 +668,16 @@ def test_released_binary_snapshot_passes_capture_validation(tmp_path):
         assert not output.exists()
         assert prepare(root, output, Path(binary), Path(candidate), approved)['status'] == 'prepared-offline'
         for phase in ('candidate', 'rollback'):
-            with sqlite3.connect(output / phase / 'memory.db') as restored:
+            target = output / phase / 'memory.db'
+            assert host.file_sha256(target) == before
+            assert list(target.parent.iterdir()) == [target]
+            reader = candidate if phase == 'candidate' else binary
+            result = subprocess.run(
+                [reader, '--local', '--db', str(target), 'search', '--profile', 'personal',
+                 '--workspace', 'dakota-codex-only', '--query', 'synthetic recovery fixture'],
+                env=env, capture_output=True, text=True, check=True, timeout=30,
+            )
+            assert 'synthetic recovery fixture' in result.stdout
+            with sqlite3.connect(target) as restored:
                 assert restored.execute('SELECT value FROM fixture_live_wal').fetchall() == [('committed',)]
         assert host.file_sha256(root / 'backup.db') == before

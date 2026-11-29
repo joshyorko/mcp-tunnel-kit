@@ -66,17 +66,21 @@ def configure_instance(value):
     return INSTANCE
 
 
-def _private_memoryd_writer_dispatch(env):
+def _private_memoryd_dispatch(env, workflow):
     return (
         env.get('GITHUB_REPOSITORY') == 'joshyorko/mcp-tunnel-kit-deploy'
         and env.get('GITHUB_WORKFLOW_REF') == (
-            'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/memoryd-writer-adapter.yml@refs/heads/main'
+            f'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/{workflow}@refs/heads/main'
         )
         and env.get('GITHUB_REF') == 'refs/heads/main'
         and env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
         and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'joshyorko'
         and env.get('RUNNER_NAME') == 'pi5-01-mcp-control-plane'
     )
+
+
+def _private_memoryd_writer_dispatch(env):
+    return _private_memoryd_dispatch(env, 'memoryd-writer-adapter.yml')
 
 
 JOB_ROUTE_OPERATIONS = ('job-app-route-deploy', 'job-app-route-recover', 'job-app-loopback-check')
@@ -108,10 +112,12 @@ def trusted_context(env, local=False, operation=None):
             and operation in ('executor-preflight', 'executor-redeploy-pinned')
         )
         private_writer = operation == 'memoryd-upgrade' and _private_memoryd_writer_dispatch(env)
+        private_backend = operation == 'memoryd-backend-switch' and _private_memoryd_dispatch(
+            env, 'memoryd-backend-migration.yml')
         private_route = operation in JOB_ROUTE_OPERATIONS and job_route_dispatch(env)
         if not local and (
             LOCAL_CONFIGURED
-            or (repository != 'joshyorko/mcp-tunnel-kit' and not (private_recovery or private_writer or private_route))
+            or (repository != 'joshyorko/mcp-tunnel-kit' and not (private_recovery or private_writer or private_backend or private_route))
             or (operation in JOB_ROUTE_OPERATIONS and not private_route)
             or (operation == 'memoryd-upgrade' and not private_writer)
             or env.get('GITHUB_REF') != 'refs/heads/main'
@@ -336,12 +342,13 @@ def kamal_rollout_reboot(config, rollout_id, docker_config, *, accessory='memory
         raise RuntimeError('MemoryD accessory reboot outcome unknown; retain fences and reconcile before retry')
 
 
-def kamal_rollout_switch_backend(config, rollout_id, docker_config, *, phase):
+def kamal_rollout_switch_backend(config, rollout_id, docker_config, *, phase, backup_sha256, release_image):
     """Switch the prepared volume without releasing the lock or fence."""
     backend=json.loads(config.read_text())['accessories']['memoryd']
     if backend['volumes']!=[f'codex-memoryd-{rollout_id}-{phase}:/data']:
         raise ValueError('MemoryD cutover config volume does not match the fenced phase')
-    data={'rollout_id':rollout_id,'phase':phase,'image':backend['image']}
+    data={'rollout_id':rollout_id,'phase':phase,'image':backend['image'],
+          'backup_sha256':backup_sha256,'release_image':release_image}
     if remote('memoryd-rollout-backend-prepare',data).get('status')!='switch-recorded':
         raise ValueError('MemoryD backend switch was not authorized')
     kamal_rollout_reboot(config,rollout_id,docker_config,accessory='memoryd')
@@ -350,6 +357,51 @@ def kamal_rollout_switch_backend(config, rollout_id, docker_config, *, phase):
     if result.get('status')!='verified-fenced':
         raise ValueError('MemoryD backend switch was not verified')
     return result
+
+
+def kamal_rollout_complete_backend(config, rollout_id, docker_config, *, phase, backup_sha256, release_image):
+    """Apply a prepared switch and finalize while the protected caller holds the VM lock."""
+    kamal_rollout_switch_backend(config,rollout_id,docker_config,phase=phase,
+                                 backup_sha256=backup_sha256,release_image=release_image)
+    data={'rollout_id':rollout_id}
+    result=remote('memoryd-rollout-finish',data)
+    expected='complete' if phase=='candidate' else 'aborted'
+    if result.get('status')!=expected or result.get('identity_preserved') is not True:
+        raise ValueError('MemoryD backend finish was not verified')
+    if remote('memoryd-rollout-release-check',data).get('safe_to_release') is not True:
+        raise ValueError('MemoryD backend lock cannot be released')
+    kamal_rollout_lock(config,'release',rollout_id,docker_config)
+    return result
+
+
+def protected_memoryd_backend_switch(args):
+    from kamal_model import render_memoryd_cutover
+
+    if (args.local or LOCAL_CONFIGURED or not _private_memoryd_dispatch(
+            os.environ, 'memoryd-backend-migration.yml') or not args.approve_memoryd_backend
+            or not re.fullmatch(r'[a-f0-9]{32}', args.rollout_id or '')
+            or not re.fullmatch(r'sha256:[a-f0-9]{64}', args.memoryd_release_digest or '')
+            or not re.fullmatch(r'[a-f0-9]{64}', args.memoryd_backup_sha256 or '')
+            or args.memoryd_backend_phase not in ('candidate','rollback')
+            or not re.fullmatch(r'[a-f0-9]{64}', args.memoryd_adapter_sha256 or '')):
+        raise ValueError('MemoryD backend switch requires the approved private dispatch and exact pins')
+    with memoryd_rollout_recovery_lock(args.rollout_id), tempfile.TemporaryDirectory(prefix='mcp-memoryd-backend-') as directory:
+        data={'rollout_id':args.rollout_id}
+        baseline=remote('memoryd-rollout-backend-baseline',data)
+        if baseline['candidate_adapter_sha256']!=args.memoryd_adapter_sha256:
+            raise ValueError('MemoryD adapter pin differs from the fenced rollout')
+        release_image='ghcr.io/joshyorko/codex-memoryd@'+args.memoryd_release_digest
+        candidate,rollback=render_memoryd_cutover(
+            profile(),baseline['manifest'],prior=baseline['prior'],
+            release_image=release_image,
+            adapter_sha256=args.memoryd_adapter_sha256,migration_id=args.rollout_id)
+        config=Path(directory)/'memoryd.json'
+        config.write_text(candidate if args.memoryd_backend_phase=='candidate' else rollback)
+        config.chmod(0o600)
+        docker_config=remote('anonymous-docker-config')['path']
+        return kamal_rollout_complete_backend(
+            config,args.rollout_id,docker_config,phase=args.memoryd_backend_phase,
+            backup_sha256=args.memoryd_backup_sha256,release_image=release_image)
 
 
 def kamal_rollout_lock(config, operation, rollout_id, docker_config):
@@ -2093,6 +2145,8 @@ def execute(args):
         configure_instance(getattr(args,'instance_profile',None) or os.environ.get('KAMAL_INSTANCE_PROFILE',DEFAULT_INSTANCE_PROFILE))
     coordination_policy_override(getattr(args, 'cas_coordination_policy_dir', None))
     trusted_context(os.environ,args.local,args.operation)
+    if args.operation=='memoryd-backend-switch':
+        return protected_memoryd_backend_switch(args)
     if args.operation in ('adopt','deploy','rollback','executor-redeploy-pinned') and not args.approve_full_stack:raise ValueError('Explicit full-stack approval input required')
     if args.operation in ('job-app-deploy','job-app-recover'):
         raise ValueError('Job app mutation is not enabled in this preflight release')
@@ -2381,9 +2435,15 @@ def execute(args):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('operation',choices=(*JOB_ROUTE_OPERATIONS,'job-app-route-check','job-app-preflight','executor-preflight','executor-redeploy-pinned','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-scope-rebind-check','devsy-scope-rebind','preflight','status','native-reconcile','memoryd','memoryd-upgrade','memoryd-transfer','memoryd-network','memoryd-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','adopt','cas','deploy','rollback','devsy-check','devsy-apply','devsy-rollback','devsy-tap-reconcile-check','devsy-tap-reconcile','devsy-tap-rollback-check','devsy-tap-rollback'));p.add_argument('--approve-bridge-kubectl-path',action='store_true');p.add_argument('--approve-scope-binding-rebind',action='store_true');p.add_argument('--approve-full-stack',action='store_true');p.add_argument('--approve-host-devsy-apply',action='store_true');p.add_argument('--approve-host-devsy-rollback',action='store_true');p.add_argument('--approve-host-tap-reconciliation',action='store_true');p.add_argument('--approve-host-tap-rollback',action='store_true');p.add_argument('--tap-reconciliation-run-id',default=os.environ.get('TAP_RECONCILIATION_RUN_ID'));p.add_argument('--tap-reconciliation-run-attempt',default=os.environ.get('TAP_RECONCILIATION_RUN_ATTEMPT'));p.add_argument('--instance-profile',help='Absolute path to an owned mode-0600 private instance profile');p.add_argument('--native-target',default=os.environ.get('NATIVE_TARGET'));p.add_argument('--native-cwd',default=os.environ.get('NATIVE_CWD'));p.add_argument('--native-thread-id',default=os.environ.get('NATIVE_THREAD_ID'));p.add_argument('--local',action='store_true',help='Approved Pi break-glass, or bin/kamal with explicit private local config')
+    p=argparse.ArgumentParser();p.add_argument('operation',choices=(*JOB_ROUTE_OPERATIONS,'job-app-route-check','job-app-preflight','executor-preflight','executor-redeploy-pinned','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-scope-rebind-check','devsy-scope-rebind','preflight','status','native-reconcile','memoryd','memoryd-upgrade','memoryd-backend-switch','memoryd-transfer','memoryd-network','memoryd-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','adopt','cas','deploy','rollback','devsy-check','devsy-apply','devsy-rollback','devsy-tap-reconcile-check','devsy-tap-reconcile','devsy-tap-rollback-check','devsy-tap-rollback'));p.add_argument('--approve-bridge-kubectl-path',action='store_true');p.add_argument('--approve-scope-binding-rebind',action='store_true');p.add_argument('--approve-full-stack',action='store_true');p.add_argument('--approve-host-devsy-apply',action='store_true');p.add_argument('--approve-host-devsy-rollback',action='store_true');p.add_argument('--approve-host-tap-reconciliation',action='store_true');p.add_argument('--approve-host-tap-rollback',action='store_true');p.add_argument('--tap-reconciliation-run-id',default=os.environ.get('TAP_RECONCILIATION_RUN_ID'));p.add_argument('--tap-reconciliation-run-attempt',default=os.environ.get('TAP_RECONCILIATION_RUN_ATTEMPT'));p.add_argument('--instance-profile',help='Absolute path to an owned mode-0600 private instance profile');p.add_argument('--native-target',default=os.environ.get('NATIVE_TARGET'));p.add_argument('--native-cwd',default=os.environ.get('NATIVE_CWD'));p.add_argument('--native-thread-id',default=os.environ.get('NATIVE_THREAD_ID'));p.add_argument('--local',action='store_true',help='Approved Pi break-glass, or bin/kamal with explicit private local config')
     p.add_argument('--job-route-recover-attempt')
     p.add_argument('--approve-memoryd-writer',action='store_true')
+    p.add_argument('--approve-memoryd-backend',action='store_true')
+    p.add_argument('--memoryd-release-digest')
+    p.add_argument('--memoryd-adapter-sha256')
+    p.add_argument('--memoryd-backup-sha256')
+    p.add_argument('--memoryd-backend-phase',choices=('candidate','rollback'))
+    p.add_argument('--rollout-id')
     p.add_argument('--confirm-import-quiescent',action='store_true')
     p.add_argument('--approve-legacy-abandon',action='store_true')
     p.add_argument('--cas-coordination-policy-dir', help='Owner-selected private VM policy directory; no profile or credential rewrite')

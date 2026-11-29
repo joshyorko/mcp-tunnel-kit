@@ -71,10 +71,18 @@ def prepare(capture, output, prior, candidate, pins):
         if restored.get("restored") is not True or restored.get("prior_backup") is not None:
             raise ValueError("MemoryD fresh restore was not verified")
         _memoryd_restore_sqlite(target, facts)
-        status = call(new if phase == "candidate" else old, target, "status")
+        if file_sha256(target) != facts["backup_sha256"]:
+            raise ValueError("Fresh restore differs from the reviewed backup")
+        # Startup migrates the candidate. Rehearse on copies so the controller
+        # can verify both prepared volumes against the original backup bytes.
+        audit = directory / "audit.db"
+        shutil.copyfile(target, audit)
+        status = call(new if phase == "candidate" else old, audit, "status")
         if status.get("storage_schema_version") != (16 if phase == "candidate" else 13):
             raise ValueError("MemoryD store opened at an unexpected schema")
-        _memoryd_restore_sqlite(target, facts)
+        _memoryd_restore_sqlite(audit, facts)
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            (directory / ("audit.db" + suffix)).unlink(missing_ok=True)
     return {"status": "prepared-offline", "pins": pins}
 
 
