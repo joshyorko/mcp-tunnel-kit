@@ -1995,11 +1995,19 @@ def job_app_socket_workflow(operation, attempt, directory):
     if check['status'] != 'ready':
         return {'status':'prerequisites-blocked','reason':check.get('reason')}
     from job_app_release import ForcedSSH
+    from job_app_image_receipt import normalize
+    release = ROOT / 'config/job-app-socket-release.json'
+    if not release.is_file():
+        return {'status':'prerequisites-blocked','reason':'app-publisher-receipt-missing'}
+    entries = json.loads(release.read_text())
+    if any(entries.get(app) is None for app in ('tracker','easy_apply')):
+        return {'status':'prerequisites-blocked','reason':'app-publisher-receipt-missing'}
+    expected = {app:normalize(app,entries[app]) for app in ('tracker','easy_apply')}
     generation = subprocess.check_output(['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip()
     pi = ForcedSSH(DEFAULT_SSH.parent / 'job-apps', route_only=True)
-    admission = pi('check', {'generation':generation,'attempt':attempt})
+    admission = pi('socket-check', {'generation':generation,'attempt':attempt,'images':expected})
     if admission.get('status') != 'ready':
-        return {'status':'prerequisites-blocked','reason':'pi-admission-not-ready'}
+        return {'status':'prerequisites-blocked','reason':admission.get('reason') or 'pi-admission-not-ready'}
     if operation == 'check':
         return {'status':'prerequisites-ready'}
 

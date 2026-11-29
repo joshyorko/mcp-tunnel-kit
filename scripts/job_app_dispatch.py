@@ -11,7 +11,8 @@ EXPECTED = {
     "job-app-route-recover": "rolled-back",
 }
 STATUSES = set(EXPECTED.values()) | {"prerequisites-blocked", "recovery-required"}
-REASONS = {"socket-peer-or-image-receipt-missing", "socket-rollout-already-journaled", "pi-admission-not-ready"}
+REASONS = {"socket-peer-files-invalid", "app-publisher-receipt-missing", "socket-rollout-already-journaled",
+           "pi-admission-not-ready", "image_not_qualified", "tailnet_policy_unverified", "release_pin_unverified"}
 
 
 def main(operation, original):

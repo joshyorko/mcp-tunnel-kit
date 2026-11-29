@@ -4670,13 +4670,8 @@ def job_app_socket_runtime(data):
                 info = (identity / name).lstat()
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
                     raise ValueError
-            release = json.loads(private(identity / 'release.json'))
-            if (set(release) != {'tracker', 'easy_apply', 'peer_verified'}
-                    or release['peer_verified'] is not True
-                    or not all(re.fullmatch(r'sha256:[a-f0-9]{64}',release[app]) for app in ('tracker','easy_apply'))):
-                raise ValueError
         except (OSError, ValueError, TypeError):
-            return {'status':'blocked','reason':'socket-peer-or-image-receipt-missing'}
+            return {'status':'blocked','reason':'socket-peer-files-invalid'}
         executor, runtime = components()
         if bridge() is not None:
             raise ValueError('Socket bridge already exists')

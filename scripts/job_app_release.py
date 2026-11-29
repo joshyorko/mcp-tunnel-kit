@@ -172,7 +172,7 @@ class ForcedSSH:
             return value
 
     def __call__(self, operation, context):
-        if operation not in {"check", "apply", "verify", "commit", "rollback"}:
+        if operation not in {"check", "apply", "verify", "commit", "rollback"} and not (self.route_only and operation == "socket-check"):
             raise ValueError("Unsupported Pi lifecycle operation")
         payload = dict(context, operation=operation)
         if self.route_only:

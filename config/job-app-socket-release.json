@@ -1,0 +1,12 @@
+{
+  "tracker": {
+    "source_repository": "joshyorko/job-hunt-tracker",
+    "source_revision": "c40431c28d53838cb5f71e9d9362e3d501f76b38",
+    "platform": "linux/arm64",
+    "image": "ghcr.io/joshyorko/job-hunt-tracker@sha256:ed82917900890fdfa16d9bc20498be821de32f61130bfd4af645f0d458387cef",
+    "image_config_digest": "sha256:3ca4d4a3a282eb06f8be2b0d6411ecf71a6288aa08a6e36fbf37d2c0635146f8",
+    "workflow_run_id": 46263907962,
+    "workflow_run_attempt": 1
+  },
+  "easy_apply": null
+}

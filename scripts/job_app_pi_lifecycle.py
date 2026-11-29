@@ -1176,6 +1176,36 @@ def operate_routes(request, policy, backend, prior, persist):
         raise ValueError("health_check_failed")
 
 
+def assert_running_socket_pair(images, *, inspect=subprocess.check_output):
+    mounts = {
+        "tracker": ("jht-pi5-02-managed", "/var/lib/mcp-job-socket-peer/tracker", "/run/jht-mcp-peer"),
+        "easy_apply": ("easy-apply-pi5-02-managed", "/var/lib/mcp-job-socket-peer/easy-apply", "/run/easy-apply-mcp-peer"),
+    }
+    if not isinstance(images, dict) or set(images) != set(mounts):
+        raise ValueError("release_pin_unverified")
+    for app, (name, source, dest) in mounts.items():
+        spec = images[app]
+        reference, digest, revision = (spec.get(k) for k in ("image", "image_config_digest", "source_revision"))
+        if (not isinstance(reference, str) or not IMAGE_RE.fullmatch(reference)
+                or reference.split("@", 1)[0] != IMAGE_REPOSITORIES[app]
+                or not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+                or not isinstance(revision, str) or not REVISION_RE.fullmatch(revision)):
+            raise ValueError("release_pin_unverified")
+        prefix = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
+        try:
+            image, = json.loads(inspect(prefix + ["image","inspect",reference], timeout=12))
+            container, = json.loads(inspect(prefix + ["container","inspect",name], timeout=12))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise ValueError("image_not_qualified") from None
+        if (reference not in image["RepoDigests"] or image["Id"] != digest or
+                (image["Os"], image["Architecture"]) != ("linux","arm64") or
+                image["Config"]["Labels"].get("org.opencontainers.image.revision") != revision or
+                container["Image"] != digest or not container["State"]["Running"] or
+                not any(m.get("Type") == "bind" and m.get("Source") == source and m.get("Destination") == dest
+                        for m in container["Mounts"])):
+            raise ValueError("image_not_qualified")
+
+
 def route_only_request(request):
     """Use a distinct journal; the existing application transaction stays closed."""
     from job_app_tailnet import Tailscale, validate_policy
@@ -1197,6 +1227,12 @@ def route_only_request(request):
             prior = _secure_json(route_journal, max_bytes=8192)
         except FileNotFoundError:
             prior = None
+        if request.get("operation") == "socket-check":
+            if set(request) != {"operation","generation","attempt","route_only","images"}:
+                raise ValueError("invalid_request_fields")
+            assert_running_socket_pair(request["images"])
+            request = {key:value for key,value in request.items() if key != "images"}
+            request["operation"] = "check"
         operate_routes(request, policy, Tailscale(), prior, lambda row: _atomic_json(route_journal, row))
     finally:
         os.close(lock)
