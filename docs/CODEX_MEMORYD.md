@@ -120,10 +120,21 @@ In the disposable beta.12 browser-approval probe, Executor bound the pending
 approval to its app, tool and exact invocation input. Resume before owner
 approval sent zero calls upstream. The observed response supplied no
 MemoryD-signed receipt. Keep the operator receipt mandatory. The stock
-beta.12 import returned HTTP 422 for both authenticated endpoints. The
-existing read app retained its ID, source, and catalog and recalled a
-synthetic record from the candidate. Qualification still requires separate
-account-backed writer and approver apps through the supported app SDK.
+beta.12 importer returned `CatalogImportFailed` with code `mcp_probe` after
+unauthenticated MCP discovery received HTTP 401. Keep both runtime endpoints
+authenticated.
+
+Use `scripts/memoryd_executor_app.py` to render each app's source files with
+the private bridge origin, organization slug, and exact version from
+`framework.release` (verified beta.12 SDK `0.0.1-beta.65`). Create the
+writer and approver with `appManagement.create`, verify their undeployed
+source and identities, then deploy those exact files with
+`appManagement.deploy`. Create a separate empty profile for each and call
+`accounts.connect` for its `service` requirement. The owner completes each
+connection with the matching bridge token. Verify the selected account ID
+and unchanged read app identity and catalog before using either app. The
+renderer writes source only and contains no credentials. Use browser
+approval for mutations and keep the staged native signature outside Executor.
 
 The bridge tests run its real HTTP entry point against a synthetic daemon.
 The production renderer and recovery entry points retain the released
