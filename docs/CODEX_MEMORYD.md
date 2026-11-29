@@ -86,6 +86,125 @@ a disposable loopback database. CI downloads it automatically. For a local run,
 set `MEMORYD_V010_BINARY` to that unpacked release binary before running
 `pytest tests/test_memoryd_v010_contract.py`. Without it, the test is skipped.
 
+## Native lifecycle candidate
+
+The source candidate for [#88](https://github.com/joshyorko/mcp-tunnel-kit/issues/88)
+adds two disabled-by-default surfaces to the existing bridge origin.
+
+| Endpoint | Catalog | Credential files |
+| --- | --- | --- |
+| `/mcp/lifecycle` | `memory_create`, `memory_conclude`, `memory_checkpoint`, `dream_status`, `dream_preview`, `dream_get` | `CODEX_MEMORYD_MCP_LIFECYCLE_TOKEN_FILE`, `CODEX_MEMORYD_MCP_DAEMON_LIFECYCLE_TOKEN_FILE` |
+| `/mcp/lifecycle/apply` | `dream_apply` | `CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE`, `CODEX_MEMORYD_MCP_APPROVAL_FILE` |
+
+Writer and approver app tokens are distinct. Each app account sends its token
+as `X-API-Key`. The bridge uses one private daemon bearer for both paths
+because MemoryD binds preview, get, apply and replay to the same principal.
+The bridge fixes the profile and workspace. Create submits a single native
+conclusion. Create, conclude and checkpoint pass the operation ID as
+`Idempotency-Key` with the native request. Reuse the ID with the exact payload
+on retry. Search and recall use the existing read app.
+
+An owner must inspect the frozen native proposal, including its scope, actions,
+principal and digest. On approval, use the separately held Ed25519 key to sign
+the native compact JSON tuple documented by MemoryD. Stage a JSON object with
+only `batch_id`, `digest`, and the hex `approval` signature in
+`CODEX_MEMORYD_MCP_APPROVAL_FILE`. Use a regular file owned by the bridge UID
+with mode `0400`. Atomically replace the receipt inside the mounted
+approval directory. Leave the file absent on denial. The approver tool accepts
+only the batch ID and digest. The bridge forwards a matching staged signature
+and MemoryD verifies it on first apply and replay. Keep the signing key and
+staged receipt outside Executor and agent context. Remove the receipt when
+the approval should no longer be usable through the bridge.
+
+In the disposable beta.12 browser-approval probe, Executor bound the pending
+approval to its app, tool and exact invocation input. Resume before owner
+approval sent zero calls upstream. The observed response supplied no
+MemoryD-signed receipt. Keep the operator receipt mandatory. The stock
+beta.12 importer returned `CatalogImportFailed` with code `mcp_probe` after
+unauthenticated MCP discovery received HTTP 401. Keep both runtime endpoints
+authenticated.
+
+Use `scripts/memoryd_executor_app.py` to render each app's source files with
+the private bridge origin, organization slug, and exact version from
+`framework.release` (verified beta.12 SDK `0.0.1-beta.65`). Create the
+writer and approver with `appManagement.create`, verify their undeployed
+source and identities, then deploy those exact files with
+`appManagement.deploy`. Create a separate empty profile for each and call
+`accounts.connect` for its `service` requirement. The owner completes each
+connection with the matching bridge token. Verify the selected account ID
+and unchanged read app identity and catalog before using either app. The
+renderer writes source only and contains no credentials. Use browser
+approval for mutations and keep the staged native signature outside Executor.
+
+The bridge tests run its real HTTP entry point against a synthetic daemon.
+The production renderer and recovery entry points retain the released
+v0.1.0 pin. For a disposable rehearsal, the Kamal renderer accepts a
+`memoryd_lifecycle_fixture` object with an immutable candidate
+`backend_image` and a `<fixture-name>-candidate` volume. The host and
+network must share the name `memoryd-fixture-<32 lowercase hex>` and use
+fixture SSH paths under `/tmp/<fixture-name>`. The model uses a separate
+Executor volume and renders only Executor beta.12, the daemon and the
+existing bridge. Candidate and rollback use fixture listener ports 14312,
+18787 and 18090 for Executor, the daemon and the bridge respectively.
+The candidate daemon TOML contains the token digest under
+`server.native_write_principals` and the public Ed25519 key under
+`server.review_approval_public_key`. See the native contract in
+[MemoryD PR #279](https://github.com/joshyorko/codex-memoryd/pull/279).
+
+Before owner activation, capture and verify a v0.1.0 native backup. Rehearse
+restoring it into a fresh fixture volume, then start the digest-pinned
+candidate and compare scoped reads before enabling fixture writes. Verify the
+existing read app ID and URL, beta.12 account association, denial through
+alternate calls, exact approval, and restart replay. Stop the candidate
+before rollback. Render the released v0.1.0 backend pin with the validated
+`memoryd_recovery` adapter pin and the distinct `<fixture-name>-rollback`
+volume. Restore the verified pre-upgrade backup to that volume before startup.
+Keep both backup and migrated copies for reconciliation. The old daemon must
+never open the migrated database, and rollback discards writes after the
+backup point unless reconciled separately.
+
+### Protected rollout and rollback
+
+This runbook is staged. The adapter-only update command cannot migrate the
+daemon. Activation requires a protected backend workflow with a verified
+release image, a rollback receipt, and an owner-approved change window.
+
+1. Record the exact daemon and Tunnel Kit commits, their passing CI and
+   independent reviews, and the immutable backend and adapter pins. Close
+   the native review findings before activation. Rehearse with those pins,
+   beta.12, a disposable restored database and synthetic keys. Verify native
+   writes and retries, scoped recall, one signed apply and replay, and denial
+   of pending, declined, unsigned and altered applies. Exercise a scheduled
+   tick with the owner key configured and automatic apply requested. Require
+   preview mode, zero memory mutations, and no automatic adoption watermark.
+2. Before a separately authorized cutover, acquire the protected deployment
+   lock and fence all MemoryD writers and controllers. Record the existing
+   read app ID, URL, catalog and account binding, the daemon and bridge pins,
+   and Executor and tunnel identity. Make and verify a native v0.1.0 backup
+   after the write fence. Record its digest and the restore target. Keep
+   the note-only writer disabled.
+3. Migrate the approved datastore through the protected backend workflow.
+   Verify startup, schema, scoped reads and read app identity before adding
+   the writer and approver profiles. Use separate account credentials and
+   keep the signing key with the owner. Leave the approval receipt absent
+   until the owner approves an exact proposal. Keep the fence on if the
+   outcome is unknown.
+4. On failure, disable the two new profiles and remove any staged receipt.
+   Stop candidate writes. Capture and verify a separate candidate backup
+   for reconciliation, then restore the verified pre-upgrade backup to a
+   fresh volume. Boot the pinned v0.1.0 daemon and prior read-only adapter
+   against that restored volume. Verify the original read app ID, URL,
+   catalog and scoped recall before clearing the fence. Keep the migrated
+   copy intact. Reconcile post-backup writes separately before discarding
+   either copy.
+
+**Owner decision.** Approve one protected change window for the recorded
+daemon and bridge pins, separate writer and approver profiles, and the
+verified pre-upgrade backup as the rollback point. The decision authorizes
+the cutover only after the listed review and rehearsal gates pass. It does
+not authorize a Dreamer proposal. Each proposal requires its own owner
+signature.
+
 ## Managed service wiring
 
 `compose.memoryd.yaml` is an opt-in overlay; it is not part of the default

@@ -183,7 +183,7 @@ def _accessory(service, image, host, network, *, options=None, **values):
 
 def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
            cas_retired=False, job_app_origins=None, memoryd_writer=False,
-           job_app_executor_loopback=False):
+           job_app_executor_loopback=False, memoryd_lifecycle_fixture=None):
     """Return a Kamal config as JSON (valid YAML), with no secret contents."""
     profile = _validate_profile(profile)
     images = validate_manifest(manifest)
@@ -210,6 +210,29 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         memoryd_adapter=memoryd_recovery['adapter_sha256']
         memoryd_adapter_image=memoryd_recovery['adapter_image']
 
+    if memoryd_lifecycle_fixture is not None:
+        if (not _keys(memoryd_lifecycle_fixture, {"backend_image", "volume"})
+                or not allow_memoryd_mcp or not cas_retired
+                or memoryd_writer or job_origins
+                or not re.fullmatch(r"memoryd-fixture-[a-f0-9]{32}", host)
+                or state != f"/tmp/{host}" or network != host
+                or any(not profile[key].startswith(state + "/")
+                       for key in ("ssh_key", "ssh_config", "ssh_known_hosts"))
+                or not images["executor"].startswith(_REPOSITORIES["executor"] + "@")):
+            raise ValueError("MemoryD lifecycle requires an isolated fixture model")
+        candidate = memoryd_lifecycle_fixture["backend_image"]
+        volume = memoryd_lifecycle_fixture["volume"]
+        rollback = candidate == _CODEX_MEMORYD_IMAGE
+        stage = "rollback" if rollback else "candidate"
+        if (not isinstance(candidate, str)
+                or not re.fullmatch(r"ghcr\.io/joshyorko/codex-memoryd@sha256:[a-f0-9]{64}", candidate)
+                or volume != f"{host}-{stage}" or rollback != (memoryd_recovery is not None)):
+            raise ValueError("MemoryD fixture requires an exact image, stage volume and rollback pin")
+        memoryd_image = candidate
+
+    executor_host_port, daemon_port, bridge_port = (
+        (14312, 18787, 18090) if memoryd_lifecycle_fixture is not None else (4312, 8787, 8090)
+    )
     executor = _accessory(
         "mcp-control-plane-executor",
         images["executor"],
@@ -225,14 +248,14 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
             "health-start-period": "30s",
             "health-retries": 12,
         },
-        port="127.0.0.1:4312:4312",
+        port=f"127.0.0.1:{executor_host_port}:4312",
         env={
             "clear": {
                 "DO_NOT_TRACK": "1",
                 "EXECUTOR_DISABLE_ANALYTICS": "1",
                 "HOST": "0.0.0.0",
                 "PORT": "4312",
-                "BETTER_AUTH_URL": "http://127.0.0.1:4312",
+                "BETTER_AUTH_URL": f"http://127.0.0.1:{executor_host_port}",
                 "EXECUTOR_DATA_DIR": "/app/data",
                 "EXECUTOR_APPS_ALLOW_PRIVATE_FETCH": "true",
                 "EXECUTOR_URL_ALLOW_HTTP_ORIGINS": json.dumps(
@@ -372,7 +395,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
             "memory": "256m",
             "cpus": "0.5",
             "log-opt": "max-size=10m",
-            "health-cmd": "curl -fsS http://127.0.0.1:8787/healthz || exit 1",
+            "health-cmd": f"curl -fsS http://127.0.0.1:{daemon_port}/healthz || exit 1",
             "health-interval": "10s",
             "health-timeout": "3s",
             "health-start-period": "15s",
@@ -381,7 +404,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         env={
             "clear": {
                 "CODEX_MEMORYD_DB": "/data/memory.db",
-                "CODEX_MEMORYD_BIND": "127.0.0.1:8787",
+                "CODEX_MEMORYD_BIND": f"127.0.0.1:{daemon_port}",
                 "CODEX_MEMORYD_LOG": "info",
             }
         },
@@ -407,7 +430,7 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
                 "python3 -c \"import urllib.request; opener=urllib.request.build_opener("
                 "urllib.request.ProxyHandler({})); opener.open('http://"
                 + gateway
-                + ":8090/healthz',timeout=2).read()\""
+                + f":{bridge_port}/healthz',timeout=2).read()\""
             ),
             "health-interval": "10s",
             "health-timeout": "3s",
@@ -417,8 +440,8 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         cmd="/opt/tunnel-kit/codex_memoryd_mcp.py",
         env={
             "clear": {
-                "CODEX_MEMORYD_URL": "http://127.0.0.1:8787",
-                "CODEX_MEMORYD_MCP_BIND": f"{gateway}:8090",
+                "CODEX_MEMORYD_URL": f"http://127.0.0.1:{daemon_port}",
+                "CODEX_MEMORYD_MCP_BIND": f"{gateway}:{bridge_port}",
             }
         },
         volumes=[
@@ -431,6 +454,23 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
         token_file = '/run/secrets/memoryd-mcp-write-token'
         memoryd_mcp['env']['clear']['CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE'] = token_file
         memoryd_mcp['volumes'].append(f'{secret_dir}/memoryd-mcp-write-token:{token_file}:ro')
+
+    if memoryd_lifecycle_fixture is not None:
+        memoryd["volumes"] = [f"{volume}:/data"]
+    if memoryd_lifecycle_fixture is not None and not rollback:
+        memoryd["cmd"] = "--config /run/secrets/memoryd-fixture.toml serve"
+        memoryd["volumes"].append(f"{secret_dir}/memoryd-fixture/daemon.toml:/run/secrets/memoryd-fixture.toml:ro")
+        for key, filename in (
+            ("CODEX_MEMORYD_MCP_LIFECYCLE_TOKEN_FILE", "mcp-lifecycle"),
+            ("CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE", "mcp-apply"),
+            ("CODEX_MEMORYD_MCP_DAEMON_LIFECYCLE_TOKEN_FILE", "daemon-lifecycle"),
+        ):
+            path = f"/run/secrets/memoryd-{filename}"
+            memoryd_mcp["env"]["clear"][key] = path
+            memoryd_mcp["volumes"].append(f"{secret_dir}/memoryd-fixture/{filename}:{path}:ro")
+        approvals = "/run/secrets/memoryd-approvals"
+        memoryd_mcp["env"]["clear"]["CODEX_MEMORYD_MCP_APPROVAL_FILE"] = f"{approvals}/approval.json"
+        memoryd_mcp["volumes"].append(f"{secret_dir}/memoryd-fixture/approvals:{approvals}:ro")
 
     config = {
         "service": "mcp-control-plane",
@@ -466,15 +506,33 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
     }
     if cas_retired:
         del config["accessories"]["cas"]
+    if memoryd_lifecycle_fixture is not None:
+        config["service"] = host
+        config["image"] = images["executor"]
+        config["accessories"] = {"executor": executor, "memoryd": memoryd, "memoryd-mcp": memoryd_mcp}
+        for name, accessory in config["accessories"].items():
+            accessory["service"] = f"{host}-{name}"
+        executor["volumes"] = [f"{host}-executor:/app/data"]
+        executor["env"]["clear"]["EXECUTOR_URL_ALLOW_HTTP_ORIGINS"] = json.dumps([f"http://{gateway}:{bridge_port}"])
     return json.dumps(config, indent=2) + "\n"
 
 
 def main():
     try:
         request = json.load(sys.stdin)
-        if not _keys(request, {"profile", "manifest"}):
+        fixture_keys = {"profile", "manifest", "memoryd_lifecycle_fixture"}
+        if _keys(request, fixture_keys) or _keys(request, fixture_keys | {"memoryd_recovery"}):
+            if request["memoryd_lifecycle_fixture"] is None:
+                _invalid()
+            sys.stdout.write(render(
+                request["profile"], request["manifest"],
+                cas_retired=True, memoryd_lifecycle_fixture=request["memoryd_lifecycle_fixture"],
+                memoryd_recovery=request.get("memoryd_recovery"),
+            ))
+        elif _keys(request, {"profile", "manifest"}):
+            sys.stdout.write(render(request["profile"], request["manifest"]))
+        else:
             _invalid()
-        sys.stdout.write(render(request["profile"], request["manifest"]))
         return 0
     except (OSError, TypeError, ValueError):
         print("invalid_kamal_deploy_model", file=sys.stderr)

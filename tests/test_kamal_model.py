@@ -64,6 +64,93 @@ def rendered(profile_value=None, manifest_value=None):
     )
 
 
+def test_memoryd_lifecycle_fixture_renderer_uses_disposable_volume_and_distinct_mounts():
+    name = "memoryd-fixture-" + "a" * 32
+    state = "/tmp/" + name
+    target = profile()
+    target.update(host=name, state_dir=state, ssh_key=state + "/key",
+                  ssh_config=state + "/ssh_config", ssh_known_hosts=state + "/known_hosts")
+    target["network"]["name"] = name
+    fixture = {
+        "backend_image": "ghcr.io/joshyorko/codex-memoryd@sha256:" + "f" * 64,
+        "volume": name + "-candidate",
+    }
+    request = {"profile": target, "manifest": manifest(), "memoryd_lifecycle_fixture": fixture}
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "kamal_model.py")],
+        input=json.dumps(request),
+        text=True, capture_output=True, check=True,
+    )
+    accessories = json.loads(result.stdout)["accessories"]
+    baseline = rendered()["accessories"]
+    assert set(accessories) == {"executor", "memoryd", "memoryd-mcp"}
+    assert all(accessory["host"] == name and accessory["service"].startswith(name + "-")
+               for accessory in accessories.values())
+    assert accessories["executor"]["image"] == baseline["executor"]["image"]
+    assert accessories["executor"]["volumes"] == [name + "-executor:/app/data"]
+    assert accessories["executor"]["network"] == name
+    assert accessories["executor"]["port"] == "127.0.0.1:14312:4312"
+    assert accessories["executor"]["env"]["clear"]["BETTER_AUTH_URL"] == "http://127.0.0.1:14312"
+    assert json.loads(accessories["executor"]["env"]["clear"]["EXECUTOR_URL_ALLOW_HTTP_ORIGINS"]) == [
+        "http://172.30.86.1:18090",
+    ]
+    backend = accessories["memoryd"]
+    bridge = accessories["memoryd-mcp"]
+    assert backend["image"] == fixture["backend_image"]
+    assert fixture["volume"] + ":/data" in backend["volumes"]
+    assert "codex-memoryd-data:/data" not in backend["volumes"]
+    assert backend["env"]["clear"]["CODEX_MEMORYD_BIND"] == "127.0.0.1:18787"
+    assert "127.0.0.1:18787/healthz" in backend["options"]["health-cmd"]
+    assert bridge["env"]["clear"]["CODEX_MEMORYD_URL"] == "http://127.0.0.1:18787"
+    assert bridge["env"]["clear"]["CODEX_MEMORYD_MCP_BIND"] == "172.30.86.1:18090"
+    assert "172.30.86.1:18090/healthz" in bridge["options"]["health-cmd"]
+    credential_paths = {path for key, path in bridge["env"]["clear"].items() if key.endswith("_TOKEN_FILE")}
+    assert len(credential_paths) == 3
+    assert all(any(mount.endswith(":" + path + ":ro") for mount in bridge["volumes"]) for path in credential_paths)
+    approval_path = bridge["env"]["clear"]["CODEX_MEMORYD_MCP_APPROVAL_FILE"]
+    assert approval_path == "/run/secrets/memoryd-approvals/approval.json"
+    assert any(mount.endswith("/approvals:/run/secrets/memoryd-approvals:ro") for mount in bridge["volumes"])
+    assert "CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE" not in bridge["env"]["clear"]
+    assert baseline["memoryd"]["volumes"] == ["codex-memoryd-data:/data"]
+    assert len(baseline["memoryd-mcp"]["volumes"]) == 1
+    for invalid in ({"volume": "codex-memoryd-data"}, {"backend_image": "ghcr.io/joshyorko/codex-memoryd:latest"}):
+        with pytest.raises(ValueError, match="exact image"):
+            kamal_model.render(target, manifest(), cas_retired=True,
+                               memoryd_lifecycle_fixture={**fixture, **invalid})
+    with pytest.raises(ValueError, match="isolated fixture"):
+        kamal_model.render(target, manifest(), cas_retired=True,
+                           memoryd_lifecycle_fixture=fixture, memoryd_writer=True)
+    with pytest.raises(ValueError, match="isolated fixture"):
+        kamal_model.render(profile(), manifest(), cas_retired=True, memoryd_lifecycle_fixture=fixture)
+
+    prior = {
+        "status": "captured",
+        "backend_image": baseline["memoryd"]["image"],
+        "adapter_image": baseline["memoryd-mcp"]["image"],
+        "adapter_sha256": "e" * 64,
+    }
+    rollback_fixture = {"backend_image": prior["backend_image"], "volume": name + "-rollback"}
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "kamal_model.py")],
+        input=json.dumps({**request, "memoryd_lifecycle_fixture": rollback_fixture,
+                          "memoryd_recovery": prior}),
+        text=True, capture_output=True, check=True,
+    )
+    rollback = json.loads(result.stdout)["accessories"]
+    assert rollback["memoryd"]["image"] == prior["backend_image"]
+    assert rollback["memoryd"]["volumes"] == [name + "-rollback:/data"]
+    assert rollback["memoryd"]["env"]["clear"]["CODEX_MEMORYD_BIND"] == "127.0.0.1:18787"
+    assert rollback["memoryd-mcp"]["env"]["clear"]["CODEX_MEMORYD_URL"] == "http://127.0.0.1:18787"
+    assert rollback["executor"]["port"] == "127.0.0.1:14312:4312"
+    assert rollback["memoryd-mcp"]["image"] == prior["adapter_image"]
+    assert len(rollback["memoryd-mcp"]["volumes"]) == 1
+    assert prior["adapter_sha256"] in rollback["memoryd-mcp"]["volumes"][0]
+    assert not any("TOKEN_FILE" in key for key in rollback["memoryd-mcp"]["env"]["clear"])
+    with pytest.raises(ValueError, match="stage volume"):
+        kamal_model.render(target, manifest(), cas_retired=True, memoryd_recovery=prior,
+                           memoryd_lifecycle_fixture={**rollback_fixture, "volume": fixture["volume"]})
+
+
 def test_accessory_model_keeps_private_control_plane_topology_and_order():
     config = rendered()
 
