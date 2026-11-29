@@ -14,7 +14,8 @@ STATUSES = set(EXPECTED.values()) | {"prerequisites-blocked", "recovery-required
 REASONS = {"socket-peer-files-invalid", "app-publisher-receipt-missing", "socket-rollout-already-journaled",
            "pi-admission-not-ready", "image_not_qualified", "tailnet_policy_unverified", "release_pin_unverified",
            "executor-origins-differ", "executor-reboot", "socket-bridge-start",
-           "executor-source-discovery", "executor-discovery-commit"}
+           "executor-source-discovery", "executor-discovery-commit",
+           "executor-profile-reconcile", "executor-catalog-mismatch"}
 
 
 def main(operation, original):

@@ -192,3 +192,28 @@ def test_socket_deploy_keeps_proposed_and_recovery_files_distinct(monkeypatch, t
     }
     assert paths == [tmp_path / "socket-proposed" / "deploy.yml"]
     assert paths[0].read_text() != (tmp_path / "socket-fallback" / "deploy.yml").read_text()
+
+
+def test_socket_reconciles_the_existing_profile_for_the_active_deployment():
+    from unittest.mock import Mock
+
+    from job_app_socket_cutover import reconcile_profile
+
+    prefix = "/api/organizations/fixture"
+    app_id = "app_fixture123"
+    profile_id = "ins_fixture123"
+    app = f"{prefix}/apps/{app_id}"
+    profile = {"id": profile_id, "app": app_id, "name": "Private read-only", "accounts": {},
+               "webhookConfig": {}, "enabled": True, "revision": 1, "status": "needs-setup"}
+    ready = {**profile, "revision": 2, "status": "ready", "reconciledDeployment": "dpl_new"}
+    http = Mock()
+    http.request.side_effect = [
+        ({"activeDeployment": "dpl_new"}, {}), ([profile], {}), (ready, {}), ([ready], {}),
+    ]
+    reconcile_profile(http, prefix, app_id, profile_id, restore=False)
+    assert http.request.call_args_list[2].args == (
+        "PATCH", f"{app}/profiles/{profile_id}", {"expectedRevision": 1, "accounts": {}},
+    )
+    http.request.side_effect = [({"activeDeployment": "dpl_new"}, {}), ([ready], {})]
+    reconcile_profile(http, prefix, app_id, profile_id, restore=False)
+    assert http.request.call_count == 6

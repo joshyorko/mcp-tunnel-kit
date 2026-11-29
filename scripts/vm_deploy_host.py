@@ -4793,8 +4793,14 @@ for host in sys.argv[1:]:
         if phase != 'start':
             http, session = executor_session()
             if phase == 'verify':
-                reconcile_sources(http, existing['sources'])
-            counts = discover(session)
+                try:
+                    reconcile_sources(http, existing['sources'])
+                except Exception:
+                    raise ValueError('Job source or profile reconciliation failed') from None
+            try:
+                counts = discover(session, existing['sources'])
+            except Exception:
+                raise ValueError('Job catalog discovery failed') from None
             if phase == 'commit':
                 write(journal,{**existing,'phase':'accepted'})
             return {'status':'ready','catalogs':counts}

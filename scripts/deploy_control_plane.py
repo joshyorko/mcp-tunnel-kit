@@ -2048,7 +2048,11 @@ def job_app_socket_workflow(operation, attempt, directory):
         phase = 'executor-discovery-commit'
         result = ready('commit')
         return {'status':'accepted','catalogs':result['catalogs']}
-    except Exception:
+    except Exception as error:
+        phase = {
+            'VM job-app-socket-runtime refused; Deployment boundary refused: Job source or profile reconciliation failed': 'executor-profile-reconcile',
+            'VM job-app-socket-runtime refused; Deployment boundary refused: Job catalog discovery failed': 'executor-catalog-mismatch',
+        }.get(str(error), phase)
         return {**recover(),'reason':phase}
 
 
