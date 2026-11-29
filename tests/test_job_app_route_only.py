@@ -155,3 +155,40 @@ def test_socket_recovery_restores_origins_before_apps(monkeypatch, tmp_path):
     monkeypatch.setattr(deploy, "remote", lambda action, data=None: {} if action == "wait" else original(action, data))
     assert deploy.job_app_socket_workflow("recover", "10:1", tmp_path) == {"status": "rolled-back"}
     assert phases == ["stop", "reboot", "restore", "finish"]
+
+
+def test_socket_deploy_keeps_proposed_and_recovery_files_distinct(monkeypatch, tmp_path):
+    import json
+    import deploy_control_plane as deploy
+    import job_app_release
+
+    def remote(action, data=None):
+        if action == "current":
+            return {"authority": "kamal", "manifest": {"images": {"executor": deploy.PINNED_WORKING_EXECUTOR}}}
+        if action == "job-app-origins-exact":
+            assert data == ["original"]
+            return {"compatible": True}
+        if action == "wait":
+            return {}
+        assert action == "job-app-socket-runtime"
+        return {"status": "ready", "catalogs": {"tracker": 11, "easy_apply": 36}}
+
+    def configuration(directory, _manifest, **options):
+        path = directory / "deploy.yml"
+        origins = ["original"] + list((options["job_app_origins"] or {}).values())
+        path.write_text(json.dumps({"accessories": {"executor": {"env": {"clear": {
+            "EXECUTOR_URL_ALLOW_HTTP_ORIGINS": json.dumps(origins),
+        }}}}}))
+        return path
+
+    paths = []
+    monkeypatch.setattr(deploy, "remote", remote)
+    monkeypatch.setattr(deploy, "configuration", configuration)
+    monkeypatch.setattr(deploy, "kamal", lambda path, *_: paths.append(path))
+    monkeypatch.setattr(deploy, "smoke", lambda *_: None)
+    monkeypatch.setattr(job_app_release, "ForcedSSH", lambda *_, **__: lambda *_: {"status": "ready"})
+    assert deploy.job_app_socket_workflow("deploy", "10:1", tmp_path) == {
+        "status": "accepted", "catalogs": {"tracker": 11, "easy_apply": 36},
+    }
+    assert paths == [tmp_path / "socket-proposed" / "deploy.yml"]
+    assert paths[0].read_text() != (tmp_path / "socket-fallback" / "deploy.yml").read_text()

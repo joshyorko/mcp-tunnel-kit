@@ -1979,7 +1979,9 @@ def job_app_socket_workflow(operation, attempt, directory):
         return result
 
     def config(enabled):
-        return configuration(directory, current['manifest'], cas_retired=True,
+        destination = Path(directory) / ('socket-proposed' if enabled else 'socket-fallback')
+        destination.mkdir(mode=0o700, exist_ok=True)
+        return configuration(destination, current['manifest'], cas_retired=True,
                              job_app_origins=origins if enabled else None,
                              job_app_executor_loopback=enabled)
 
@@ -2032,7 +2034,7 @@ def job_app_socket_workflow(operation, attempt, directory):
     proposed, fallback = config(True), config(False)
     if (rendered(proposed) != rendered(fallback) + list(origins.values())
             or remote('job-app-origins-exact', rendered(fallback)) != {'compatible':True}):
-        raise ValueError('Proposed configuration changes unrelated origins')
+        return {'status':'prerequisites-blocked','reason':'executor-origins-differ'}
     smoke(None)
     names = ('job_app_ssh_bridge.py','job_app_unix_forward.py','job_app_executor.py')
     ready('begin',source={name:(ROOT/'scripts'/name).read_text() for name in names})
