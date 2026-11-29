@@ -7,7 +7,7 @@ import subprocess
 from threading import Thread
 
 from job_app_executor import APP_CONTRACTS, loopback_catalog
-from job_app_unix_forward import LIMIT, METHODS
+from job_app_unix_forward import EASY_CALL_COMMAND_SECONDS, LIMIT, METHODS, SHORT_COMMAND_SECONDS, long_easy_call
 
 SSH_CONFIG = Path("/run/job-peer/ssh_config")
 PI_ALIAS = "pi5-02-job-peer"
@@ -18,13 +18,15 @@ REFUSED_HEADERS = {"authorization", "cookie", "origin", "forwarded",
 
 
 def exchange(app, message, *, protocol=None, run=subprocess.run):
+    command = COMMAND[app]
+    timeout = EASY_CALL_COMMAND_SECONDS + 15 if long_easy_call(command, message) else SHORT_COMMAND_SECONDS
     result = run(
         ["/usr/bin/ssh", "-F", str(SSH_CONFIG), "-T", "-o", "BatchMode=yes",
          "-o", "StrictHostKeyChecking=yes", "-o", "IdentitiesOnly=yes",
          "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
-         "-o", "ConnectTimeout=5", PI_ALIAS, COMMAND[app]],
+         "-o", "ConnectTimeout=5", PI_ALIAS, command],
         input=json.dumps({"message": message, "protocol": protocol}, separators=(",", ":")).encode(),
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=45,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=timeout,
     )
     if len(result.stdout) > 3 * LIMIT:
         raise ValueError("oversized job peer receipt")

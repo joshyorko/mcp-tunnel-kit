@@ -14,17 +14,33 @@ SOCKETS = {
 }
 LIMIT = 2 * 1024 * 1024
 METHODS = {"initialize", "notifications/initialized", "tools/list", "tools/call", "ping"}
+CONNECT_SECONDS = 5
+SHORT_BACKEND_SECONDS = 40
+SHORT_COMMAND_SECONDS = 45
+EASY_CALL_BACKEND_SECONDS = 600
+EASY_CALL_COMMAND_SECONDS = 615
+
+
+def long_easy_call(command, message):
+    return (command == "easy-apply-mcp" and isinstance(message, dict)
+            and message.get("jsonrpc") == "2.0" and message.get("method") == "tools/call")
 
 
 class UnixHttp(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("mcp.private", timeout=40)
+    def __init__(self, path, *, timeout):
+        super().__init__("mcp.private", timeout=timeout)
         self.path = path
 
     def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.path)
+        with_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with_socket.settimeout(CONNECT_SECONDS)
+            with_socket.connect(self.path)
+            with_socket.settimeout(self.timeout)
+        except OSError:
+            with_socket.close()
+            raise
+        self.sock = with_socket
 
 
 def forward(command, raw, *, protocol=None, connect=UnixHttp):
@@ -45,7 +61,8 @@ def forward(command, raw, *, protocol=None, connect=UnixHttp):
         if not isinstance(protocol, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", protocol):
             raise ValueError("Job socket forward refused")
         headers["MCP-Protocol-Version"] = protocol
-    backend = connect(path)
+    timeout = EASY_CALL_BACKEND_SECONDS if long_easy_call(command, body) else SHORT_BACKEND_SECONDS
+    backend = connect(path, timeout=timeout)
     try:
         backend.request("POST", "/mcp", raw, headers)
         response = backend.getresponse()
@@ -63,8 +80,12 @@ def forward(command, raw, *, protocol=None, connect=UnixHttp):
 
 
 def main():
+    def expired(_signum, _frame):
+        raise TimeoutError
+
+    signal.signal(signal.SIGALRM, expired)
     try:
-        signal.alarm(45)
+        signal.alarm(SHORT_COMMAND_SECONDS)
         command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
         if command not in SOCKETS or os.geteuid() == 0:
             raise ValueError
@@ -75,6 +96,8 @@ def main():
         if not isinstance(envelope, dict) or set(envelope) != {"message", "protocol"}:
             raise ValueError
         message = json.dumps(envelope["message"], separators=(",", ":")).encode()
+        if long_easy_call(command, envelope["message"]):
+            signal.alarm(EASY_CALL_COMMAND_SECONDS)
         print(json.dumps(forward(command, message, protocol=envelope["protocol"])))
     except (ValueError, OSError, http.client.HTTPException):
         sys.exit("Job socket forward refused")

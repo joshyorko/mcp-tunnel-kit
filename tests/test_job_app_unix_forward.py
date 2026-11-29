@@ -19,7 +19,7 @@ def test_fixed_forward(command):
     )
     connect = Mock(return_value=backend)
     assert forward(command, LIST, connect=connect)["status"] == 200
-    connect.assert_called_once_with(SOCKETS[command])
+    connect.assert_called_once_with(SOCKETS[command], timeout=40)
     method, path, data, headers = backend.request.call_args.args
     assert (method, path, data) == ("POST", "/mcp", LIST)
     assert headers["Host"] == "mcp.private" and "Authorization" not in headers
@@ -68,6 +68,7 @@ def test_ssh_bridge_checks_exact_catalog_for_the_selected_app():
     run = Mock(return_value=SimpleNamespace(stdout=json.dumps(reply).encode()))
     assert exchange("tracker", message, run=run) == (200, raw)
     assert run.call_args.args[0][-1] == "tracker-mcp"
+    assert run.call_args.kwargs["timeout"] == 45
     with pytest.raises(ValueError, match="differs"):
         exchange("easy_apply", message, run=run)
 
@@ -78,3 +79,76 @@ def test_protocol_header_cannot_add_untrusted_headers(protocol):
     with pytest.raises(ValueError):
         forward("tracker-mcp", LIST, protocol=protocol, connect=connect)
     connect.assert_not_called()
+
+
+@pytest.mark.parametrize(("app", "delay", "short_timeout"), (
+    ("easy_apply", 46, None), ("tracker", 1.2, 1),
+))
+def test_tool_call_deadline_through_bridge_and_forced_command(app, delay, short_timeout):
+    import os
+    from pathlib import Path
+    import socketserver
+    import subprocess
+    import sys
+    import tempfile
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler
+
+    from job_app_ssh_bridge import exchange
+
+    if os.geteuid() == 0:
+        pytest.skip("forced command requires non-root by design")
+    calls = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_POST(self):
+            message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(message["method"])
+            time.sleep(delay)
+            reply = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": {}}).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+            except BrokenPipeError:
+                pass
+
+        def log_message(self, *_):
+            pass
+
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    with tempfile.TemporaryDirectory() as directory:
+        path = str(Path(directory) / "mcp.sock")
+        with socketserver.UnixStreamServer(path, Upstream) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                def forced_command(argv, **kwargs):
+                    if short_timeout is not None:
+                        kwargs["timeout"] = 3
+                    child = (
+                        "import sys; import job_app_unix_forward as peer; "
+                        "peer.SOCKETS[sys.argv[1]] = sys.argv[2]; "
+                        "if_timeout = int(sys.argv[3]); "
+                        "peer.SHORT_COMMAND_SECONDS = if_timeout or peer.SHORT_COMMAND_SECONDS; "
+                        "peer.main()"
+                    )
+                    return subprocess.run(
+                        [sys.executable, "-B", "-c", child, argv[-1], path, str(short_timeout or 0)],
+                        cwd=scripts, env={**os.environ, "SSH_ORIGINAL_COMMAND": argv[-1]}, **kwargs,
+                    )
+
+                message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "synthetic_fixture", "arguments": {}}}
+                if short_timeout is None:
+                    assert exchange(app, message, run=forced_command)[0] == 200
+                else:
+                    with pytest.raises(subprocess.CalledProcessError):
+                        exchange(app, message, run=forced_command)
+                assert calls == ["tools/call"]
+            finally:
+                server.shutdown()
+                thread.join()
