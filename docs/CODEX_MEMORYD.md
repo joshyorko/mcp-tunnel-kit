@@ -94,21 +94,36 @@ adds two disabled-by-default surfaces to the existing bridge origin.
 | Endpoint | Catalog | Credential files |
 | --- | --- | --- |
 | `/mcp/lifecycle` | `memory_create`, `memory_conclude`, `memory_checkpoint`, `dream_status`, `dream_preview`, `dream_get` | `CODEX_MEMORYD_MCP_LIFECYCLE_TOKEN_FILE`, `CODEX_MEMORYD_MCP_DAEMON_LIFECYCLE_TOKEN_FILE` |
-| `/mcp/lifecycle/apply` | `dream_apply` | `CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE`, `CODEX_MEMORYD_MCP_DAEMON_APPLY_TOKEN_FILE` |
+| `/mcp/lifecycle/apply` | `dream_apply` | `CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE`, `CODEX_MEMORYD_MCP_APPROVAL_FILE` |
 
-Each pair uses distinct tokens. Executor sends the first token via its
-authenticated app account as `X-API-Key`. The bridge uses the second as a
-bearer to the numeric-loopback daemon. Existing file ownership and mode rules
-apply. The bridge injects its fixed profile and workspace and exposes no
-generic daemon call. Preserve an operation ID when retrying the exact native
-write. Search and recall use the existing read app.
+Writer and approver app tokens are distinct. Each app account sends its token
+as `X-API-Key`. The bridge uses one private daemon bearer for both paths
+because MemoryD binds preview, get, apply and replay to the same principal.
+The bridge fixes the profile and workspace. Create submits a single native
+conclusion. Create, conclude and checkpoint pass the operation ID as
+`Idempotency-Key` with the native request. Reuse the ID with the exact payload
+on retry. Search and recall use the existing read app.
 
-Before allowing an apply, the daemon must validate a separate operator grant
-for the exact profile, workspace, proposal ID and digest. The apply app
-credential confers access to request the tool. Keep the daemon grant outside
-Executor, including its tool input and approval UI. The daemon must check the
-grant for replay as well as first apply. Keep the protected proposal-bound
-grant mandatory regardless of Executor's approval UI.
+An owner must inspect the frozen native proposal, including its scope, actions,
+principal and digest. On approval, use the separately held Ed25519 key to sign
+the native compact JSON tuple documented by MemoryD. Stage a JSON object with
+only `batch_id`, `digest`, and the hex `approval` signature in
+`CODEX_MEMORYD_MCP_APPROVAL_FILE`. Use a regular file owned by the bridge UID
+with mode `0400`. Atomically replace the receipt inside the mounted
+approval directory. Leave the file absent on denial. The approver tool accepts
+only the batch ID and digest. The bridge forwards a matching staged signature
+and MemoryD verifies it on first apply and replay. Keep the signing key and
+staged receipt outside Executor and agent context. Remove the receipt when
+the approval should no longer be usable through the bridge.
+
+In the disposable beta.12 browser-approval probe, Executor bound the pending
+approval to its app, tool and exact invocation input. Resume before owner
+approval sent zero calls upstream. The observed response supplied no
+MemoryD-signed receipt. Keep the operator receipt mandatory. The stock
+beta.12 import returned HTTP 422 for both authenticated endpoints. The
+existing read app retained its ID, source, and catalog and recalled a
+synthetic record from the candidate. Qualification still requires separate
+account-backed writer and approver apps through the supported app SDK.
 
 The bridge tests run its real HTTP entry point against a synthetic daemon.
 The production renderer and recovery entry points retain the released
@@ -120,8 +135,10 @@ fixture SSH paths under `/tmp/<fixture-name>`. The model uses a separate
 Executor volume and renders only Executor beta.12, the daemon and the
 existing bridge. Candidate and rollback use fixture listener ports 14312,
 18787 and 18090 for Executor, the daemon and the bridge respectively.
-The daemon credential contract is tracked in
-[MemoryD #278](https://github.com/joshyorko/codex-memoryd/issues/278).
+The candidate daemon TOML contains the token digest under
+`server.native_write_principals` and the public Ed25519 key under
+`server.review_approval_public_key`. See the native contract in
+[MemoryD PR #279](https://github.com/joshyorko/codex-memoryd/pull/279).
 
 Before owner activation, capture and verify a v0.1.0 native backup. Rehearse
 restoring it into a fresh fixture volume, then start the digest-pinned

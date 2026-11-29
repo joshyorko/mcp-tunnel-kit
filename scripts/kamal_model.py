@@ -454,22 +454,19 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
     if memoryd_lifecycle_fixture is not None:
         memoryd["volumes"] = [f"{volume}:/data"]
     if memoryd_lifecycle_fixture is not None and not rollback:
-        for key, filename in (
-            ("CODEX_MEMORYD_LIFECYCLE_TOKEN_FILE", "lifecycle"),
-            ("CODEX_MEMORYD_LIFECYCLE_APPLY_GRANT_FILE", "apply-grant"),
-        ):
-            path = f"/run/secrets/memoryd-{filename}"
-            memoryd["env"]["clear"][key] = path
-            memoryd["volumes"].append(f"{secret_dir}/memoryd-fixture/backend-{filename}:{path}:ro")
+        memoryd["cmd"] = "--config /run/secrets/memoryd-fixture.toml serve"
+        memoryd["volumes"].append(f"{secret_dir}/memoryd-fixture/daemon.toml:/run/secrets/memoryd-fixture.toml:ro")
         for key, filename in (
             ("CODEX_MEMORYD_MCP_LIFECYCLE_TOKEN_FILE", "mcp-lifecycle"),
             ("CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE", "mcp-apply"),
             ("CODEX_MEMORYD_MCP_DAEMON_LIFECYCLE_TOKEN_FILE", "daemon-lifecycle"),
-            ("CODEX_MEMORYD_MCP_DAEMON_APPLY_TOKEN_FILE", "daemon-apply"),
         ):
             path = f"/run/secrets/memoryd-{filename}"
             memoryd_mcp["env"]["clear"][key] = path
             memoryd_mcp["volumes"].append(f"{secret_dir}/memoryd-fixture/{filename}:{path}:ro")
+        approvals = "/run/secrets/memoryd-approvals"
+        memoryd_mcp["env"]["clear"]["CODEX_MEMORYD_MCP_APPROVAL_FILE"] = f"{approvals}/approval.json"
+        memoryd_mcp["volumes"].append(f"{secret_dir}/memoryd-fixture/approvals:{approvals}:ro")
 
     config = {
         "service": "mcp-control-plane",

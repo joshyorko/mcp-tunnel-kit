@@ -23,15 +23,15 @@ DEFAULT_BIND = "127.0.0.1:8090"
 MAX_BODY_BYTES = 1024 * 1024
 MAX_NOTE_CHARS = 1400
 WRITE_TOKEN_FILE_ENV = "CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE"
-LIFECYCLE_CREDENTIALS = {
-    "lifecycle": ("CODEX_MEMORYD_MCP_LIFECYCLE_TOKEN_FILE", "CODEX_MEMORYD_MCP_DAEMON_LIFECYCLE_TOKEN_FILE"),
-    "apply": ("CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE", "CODEX_MEMORYD_MCP_DAEMON_APPLY_TOKEN_FILE"),
-}
+LIFECYCLE_TOKEN_FILE = "CODEX_MEMORYD_MCP_LIFECYCLE_TOKEN_FILE"
+DAEMON_TOKEN_FILE = "CODEX_MEMORYD_MCP_DAEMON_LIFECYCLE_TOKEN_FILE"
+APPLY_TOKEN_FILE = "CODEX_MEMORYD_MCP_APPLY_TOKEN_FILE"
+APPROVAL_FILE = "CODEX_MEMORYD_MCP_APPROVAL_FILE"
 LIFECYCLE_PATHS = {"/mcp/lifecycle": "lifecycle", "/mcp/lifecycle/apply": "apply"}
-LIFECYCLE_API = "/v1/lifecycle"
+REVIEW_API = "/v1/consolidation/review"
 LIFECYCLE_ROUTES = {
-    f"{LIFECYCLE_API}/write",
-    *(f"{LIFECYCLE_API}/dream/{action}" for action in ("status", "preview", "get", "apply")),
+    "/v1/conclusions", "/v1/checkpoints",
+    *(f"{REVIEW_API}/{action}" for action in ("preview", "get", "apply")),
 }
 NOTE_SOURCE_ROOT = "executor-jarvis-notes"
 PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2024-11-05")
@@ -66,13 +66,18 @@ class MemorydBackend:
         self.authenticated_opener = build_opener(ProxyHandler({}), NoRedirect())
         self.numeric_loopback = parsed.hostname in {"127.0.0.1", "::1"}
 
-    def request(self, method: str, path: str, payload: dict | None = None, *, bearer: str | None = None) -> dict:
+    def request(self, method: str, path: str, payload: dict | None = None, *,
+                bearer: str | None = None, operation_id: str | None = None) -> dict:
         headers = {"Content-Type": "application/json"} if payload is not None else {}
         opener = self.opener
         if path in LIFECYCLE_ROUTES:
             if method != "POST" or not self.numeric_loopback or bearer is None:
                 raise BackendError("unauthorized lifecycle route")
             headers["Authorization"] = "Bearer " + bearer
+            if path in {"/v1/conclusions", "/v1/checkpoints"}:
+                if operation_id is None:
+                    raise BackendError("native write requires an operation ID")
+                headers["Idempotency-Key"] = operation_id
             opener = self.authenticated_opener
         elif bearer is not None or path not in {"/healthz", "/v1/status", "/v1/recall", "/v1/search",
                                                "/v1/sync/local-codex-memory"}:
@@ -156,7 +161,7 @@ def tool_catalog(*, write_only: bool = False) -> list[dict]:
     return tools
 
 
-OPERATION_ID = {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_-]+$"}
+OPERATION_ID = {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_.:-]+$"}
 TEXT = {"type": "string", "minLength": 1, "maxLength": 4096}
 TEXT_LIST = {"type": "array", "minItems": 1, "maxItems": 32, "items": TEXT}
 CHECKPOINT_FIELDS = dict.fromkeys(
@@ -172,11 +177,11 @@ LIFECYCLE_TOOLS = {
     ),
     "dream_status": ("status", {}, {}),
     "dream_preview": ("preview", {}, {}),
-    "dream_get": ("get", {"proposal_id": OPERATION_ID}, {}),
+    "dream_get": ("get", {"batch_id": OPERATION_ID}, {}),
     "dream_apply": (
         "apply",
-        {"proposal_id": OPERATION_ID,
-         "proposal_digest": {"type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$"}},
+        {"batch_id": OPERATION_ID,
+         "digest": {"type": "string", "minLength": 71, "maxLength": 71, "pattern": "^sha256:[0-9a-f]{64}$"}},
         {},
     ),
 }
@@ -228,7 +233,7 @@ def _valid_lifecycle_value(value, schema: dict) -> bool:
     )
 
 
-def _call_lifecycle_tool(request_id, params, backend, surface, bearer):
+def _call_lifecycle_tool(request_id, params, backend, surface, bearer, approval_file):
     name = params.get("name") if isinstance(params, dict) else None
     tool = LIFECYCLE_TOOLS.get(name) if isinstance(name, str) else None
     if tool is None or (surface == "apply") != (tool[0] == "apply"):
@@ -243,17 +248,35 @@ def _call_lifecycle_tool(request_id, params, backend, surface, bearer):
     ):
         return _tool_result(request_id, {"error": "Invalid arguments"}, is_error=True)
     payload = {"profile": PROFILE, "workspace": WORKSPACE}
-    if "operation_id" in required:
-        fields = dict(arguments)
-        payload["operation_id"] = fields.pop("operation_id")
-        payload["operation"] = {"kind": action, **fields}
-        route = f"{LIFECYCLE_API}/write"
-    else:
-        payload.update(arguments)
-        route = f"{LIFECYCLE_API}/dream/{action}"
     try:
-        response = backend.request("POST", route, payload, bearer=bearer)
-    except BackendError:
+        if action == "status":
+            data = backend.request("GET", "/v1/status").get("data", {})
+            if not isinstance(data, dict):
+                raise BackendError("invalid native status")
+            last = data.get("last_dream")
+            scoped = (isinstance(last, dict) and last.get("repo_id") is None
+                      and all(last.get(key) == value for key, value in payload.items()))
+            response = {"ok": True, "data": {**payload, "last_dream": last if scoped else None}}
+        elif "operation_id" in required:
+            fields = dict(arguments)
+            operation_id = fields.pop("operation_id")
+            if action == "create":
+                fields = {"conclusions": [fields["content"]]}
+            route = "/v1/checkpoints" if action == "checkpoint" else "/v1/conclusions"
+            response = backend.request("POST", route, {**payload, **fields},
+                                       bearer=bearer, operation_id=operation_id)
+        else:
+            payload.update(arguments)
+            if action == "apply":
+                receipt = json.loads(_read_secret_file(approval_file, 1024))
+                if (not isinstance(receipt, dict) or set(receipt) != {"batch_id", "digest", "approval"}
+                        or any(receipt.get(key) != value for key, value in arguments.items())
+                        or not isinstance(receipt["approval"], str)
+                        or not re.fullmatch(r"[0-9a-f]{128}", receipt["approval"])):
+                    raise ValueError("invalid operator receipt")
+                payload["approval"] = receipt["approval"]
+            response = backend.request("POST", f"{REVIEW_API}/{action}", payload, bearer=bearer)
+    except (BackendError, ValueError):
         return _tool_result(request_id, {"error": "MemoryD lifecycle request failed"}, is_error=True)
     return _tool_result(request_id, response)
 
@@ -377,7 +400,8 @@ def _call_tool(request_id, params: object, backend, *, write_mode=False) -> dict
     return _tool_result(request_id, response)
 
 
-def handle_message(message: object, backend, *, write_mode=False, lifecycle=None, bearer=None) -> dict | None:
+def handle_message(message: object, backend, *, write_mode=False, lifecycle=None, bearer=None,
+                   approval_file=None) -> dict | None:
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or not isinstance(message.get("method"), str):
         return _error(None, -32600, "Invalid request")
     request_id = message.get("id")
@@ -409,7 +433,7 @@ def handle_message(message: object, backend, *, write_mode=False, lifecycle=None
         return {"jsonrpc": "2.0", "id": request_id, "result": {"tools": tools}}
     if method == "tools/call":
         if lifecycle:
-            return _call_lifecycle_tool(request_id, params, backend, lifecycle, bearer)
+            return _call_lifecycle_tool(request_id, params, backend, lifecycle, bearer, approval_file)
         return _call_tool(request_id, params, backend, write_mode=write_mode)
     return _error(request_id, -32601, "Method not found")
 
@@ -520,6 +544,7 @@ class McpHandler(BaseHTTPRequestHandler):
             return
         response = handle_message(
             message, self.server.backend, write_mode=write_mode, lifecycle=lifecycle, bearer=bearer,
+            approval_file=self.server.approval_file,
         )
         if response is None:
             self.send_response(202)
@@ -533,16 +558,15 @@ class McpServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, address, backend, write_token=None, lifecycle_credentials=None):
+    def __init__(self, address, backend, write_token=None, lifecycle_credentials=None, approval_file=None):
         super().__init__(address, McpHandler)
         self.backend = backend
         self.write_token = write_token
         self.lifecycle_credentials = lifecycle_credentials or {}
+        self.approval_file = approval_file
 
 
-def _configured_write_token_from_file(path_value: str | None) -> str | None:
-    if path_value is None or not path_value.strip():
-        return None
+def _read_secret_file(path_value: str, limit: int) -> bytes:
     path = Path(path_value)
     if not path.is_absolute():
         raise ValueError("MemoryD writer secret path must be absolute")
@@ -553,19 +577,25 @@ def _configured_write_token_from_file(path_value: str | None) -> str | None:
     try:
         metadata = os.fstat(fd)
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
-                or stat.S_IMODE(metadata.st_mode) != 0o400 or metadata.st_size > 128):
+                or stat.S_IMODE(metadata.st_mode) != 0o400 or metadata.st_size > limit):
             raise ValueError("MemoryD writer secret file ownership or mode is unsafe")
         with os.fdopen(fd, "rb") as stream:
             fd = -1
-            raw = stream.read(129)
-        if raw.endswith(b"\n"):
-            raw = raw[:-1]
-        token = raw.decode("ascii")
-    except (OSError, UnicodeDecodeError) as error:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("MemoryD secret file is too large")
+        return raw
+    except OSError as error:
         raise ValueError("MemoryD writer secret file is invalid") from error
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _configured_write_token_from_file(path_value: str | None) -> str | None:
+    if path_value is None or not path_value.strip():
+        return None
+    token = _read_secret_file(path_value, 128).removesuffix(b"\n").decode("ascii")
     if len(token) < 32 or not re.fullmatch(r"[!-~]+", token):
         raise ValueError("MemoryD writer secret must be a 32+ character printable token")
     return token
@@ -576,28 +606,26 @@ def _configured_write_token() -> str | None:
 
 
 def _configured_lifecycle_credentials(note_token):
-    credentials = {}
-    used = {note_token}
-    for surface, (incoming, outgoing) in LIFECYCLE_CREDENTIALS.items():
-        token = _configured_write_token_from_file(os.environ.get(incoming))
-        bearer = _configured_write_token_from_file(os.environ.get(outgoing))
-        if token is None and bearer is None:
-            continue
-        if token in used or bearer in used or token == bearer:
-            raise ValueError("Each MemoryD lifecycle surface requires two distinct credential files")
-        credentials[surface] = (token, bearer)
-        used.update((token, bearer))
-    return credentials
+    writer, bearer, approver = (
+        _configured_write_token_from_file(os.environ.get(name))
+        for name in (LIFECYCLE_TOKEN_FILE, DAEMON_TOKEN_FILE, APPLY_TOKEN_FILE)
+    )
+    approval_file = os.environ.get(APPROVAL_FILE)
+    tokens = [token for token in (note_token, writer, bearer, approver) if token is not None]
+    if (len(tokens) != len(set(tokens)) or bool(writer or approver) != bool(bearer)
+            or bool(approver) != bool(approval_file) or (approval_file and not Path(approval_file).is_absolute())):
+        raise ValueError("MemoryD lifecycle credential configuration is incomplete or unsafe")
+    return {name: (token, bearer) for name, token in (("lifecycle", writer), ("apply", approver)) if token}, approval_file
 
 
 def main():
     address = _private_bind_address(os.environ.get("CODEX_MEMORYD_MCP_BIND", DEFAULT_BIND))
     backend = MemorydBackend(os.environ.get("CODEX_MEMORYD_URL", DEFAULT_MEMORYD_URL))
     note_token = _configured_write_token()
-    credentials = _configured_lifecycle_credentials(note_token)
+    credentials, approval_file = _configured_lifecycle_credentials(note_token)
     if credentials and not backend.numeric_loopback:
         raise ValueError("MemoryD lifecycle requires a numeric loopback daemon origin")
-    with McpServer(address, backend, note_token, credentials) as server:
+    with McpServer(address, backend, note_token, credentials, approval_file) as server:
         server.serve_forever(poll_interval=0.5)
 
 

@@ -18,8 +18,9 @@ from urllib.request import HTTPError, ProxyHandler, Request, build_opener
 
 BRIDGE = Path(__file__).resolve().parents[1] / "scripts/codex_memoryd_mcp.py"
 INPUT_KEYS = {"lifecycle": "l" * 40, "apply": "a" * 40}
-BACKEND_KEYS = {"lifecycle": "b" * 40, "apply": "g" * 40}
-PROPOSAL = {"proposal_id": "synthetic-proposal", "proposal_digest": "d" * 64}
+BACKEND_KEY = "b" * 40
+PROPOSAL = {"batch_id": "review_synthetic", "digest": "sha256:" + "d" * 64}
+SIGNED = {**PROPOSAL, "approval": "a" * 128}
 SCOPE = {"profile": "personal", "workspace": "dakota-codex-only"}
 
 
@@ -36,37 +37,36 @@ class DaemonFixture(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/v1/status":
+            self.reply(200, {"ok": True, "data": {"last_dream": {**SCOPE, "status": "ok"}}})
+            return
         if self.path != "/healthz":
-            self.server.calls.append((self.path, None, self.headers.get("Authorization")))
+            self.server.calls.append((self.path, None, self.headers.get("Authorization"), None))
         self.reply(200, {"ok": self.path == "/healthz"})
 
     def do_POST(self):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         auth = self.headers.get("Authorization")
-        self.server.calls.append((self.path, payload, auth))
+        key = self.headers.get("Idempotency-Key")
+        self.server.calls.append((self.path, payload, auth, key))
         if any(payload.get(key) != value for key, value in SCOPE.items()):
             self.reply(403, {"ok": False})
             return
-        if self.path == "/v1/lifecycle/dream/apply":
-            if (auth != "Bearer " + BACKEND_KEYS["apply"] or not self.server.approved
-                    or payload != {**SCOPE, **PROPOSAL}):
+        if self.path == "/v1/consolidation/review/apply":
+            if auth != "Bearer " + BACKEND_KEY or payload != {**SCOPE, **SIGNED}:
                 self.reply(403, {"ok": False, "error": "fixture-only private rejection"})
                 return
             if self.server.receipt is None:
                 self.server.applied += 1
                 self.server.receipt = {**PROPOSAL, "result": {"record_ids": ["synthetic-dream"]}}
             data = self.server.receipt
-        elif auth != "Bearer " + BACKEND_KEYS["lifecycle"]:
+        elif auth != "Bearer " + BACKEND_KEY:
             self.reply(403, {"ok": False})
             return
-        elif self.path == "/v1/lifecycle/write":
-            operation = payload["operation"]
-            data = {"operation_id": payload["operation_id"], "kind": operation["kind"],
-                    "result": {"synthetic_id": "synthetic-" + operation["kind"]}}
-        elif self.path == "/v1/lifecycle/dream/status":
-            data = {"pending": 1}
-        elif self.path in {"/v1/lifecycle/dream/get", "/v1/lifecycle/dream/preview"}:
-            data = {**PROPOSAL, "actions": [], "expires_at": "2099-01-01T00:00:00Z"}
+        elif self.path in {"/v1/conclusions", "/v1/checkpoints"} and key:
+            data = {"event_id": "synthetic-event"}
+        elif self.path in {"/v1/consolidation/review/get", "/v1/consolidation/review/preview"}:
+            data = {"batch": {"batch_id": PROPOSAL["batch_id"]}, "digest": PROPOSAL["digest"]}
         else:
             self.reply(404, {"ok": False})
             return
@@ -83,7 +83,6 @@ def daemon():
     with ThreadingHTTPServer(("127.0.0.1", 0), DaemonFixture) as server:
         server.calls = []
         server.applied = 0
-        server.approved = False
         server.redirect = False
         server.receipt = None
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -96,14 +95,13 @@ def daemon():
 
 
 def credentials(directory):
-    files = {}
-    for surface, token in INPUT_KEYS.items():
-        name = {"lifecycle": "LIFECYCLE", "apply": "APPLY"}[surface]
-        for role, value in (("", token), ("DAEMON_", BACKEND_KEYS[surface])):
-            file = directory / (role + name)
-            file.write_text(value + "\n")
-            file.chmod(0o400)
-            files[f"CODEX_MEMORYD_MCP_{role}{name}_TOKEN_FILE"] = str(file)
+    files = {"CODEX_MEMORYD_MCP_APPROVAL_FILE": str(directory / "approval.json")}
+    for name, value in (("LIFECYCLE", INPUT_KEYS["lifecycle"]), ("APPLY", INPUT_KEYS["apply"]),
+                        ("DAEMON_LIFECYCLE", BACKEND_KEY)):
+        file = directory / name
+        file.write_text(value + "\n")
+        file.chmod(0o400)
+        files[f"CODEX_MEMORYD_MCP_{name}_TOKEN_FILE"] = str(file)
     return files
 
 
@@ -205,20 +203,25 @@ class LifecycleBridgeTests(unittest.TestCase):
                     }, token=lifecycle)
                     self.assertEqual(status, 200)
                     self.assertFalse(response["result"]["isError"])
-                    self.assertEqual(backend.calls[-1], ("/v1/lifecycle/write", {
-                        **SCOPE, "operation_id": kind + "-1", "operation": {"kind": kind, **inputs},
-                    }, "Bearer " + BACKEND_KEYS["lifecycle"]))
-                for name, args in (("status", {}), ("preview", {}), ("get", {"proposal_id": PROPOSAL["proposal_id"]})):
+                    expected = {"conclusions": [inputs["content"]]} if kind == "create" else inputs
+                    path = "/v1/checkpoints" if kind == "checkpoint" else "/v1/conclusions"
+                    self.assertEqual(backend.calls[-1], (path, {**SCOPE, **expected},
+                                                         "Bearer " + BACKEND_KEY, kind + "-1"))
+                for name, args in (("status", {}), ("preview", {}), ("get", {"batch_id": PROPOSAL["batch_id"]})):
                     _, response = call(origin, "dream_" + name, args, token=lifecycle)
                     self.assertFalse(response["result"]["isError"])
-                    self.assertEqual(backend.calls[-1][0], "/v1/lifecycle/dream/" + name)
+                    if name != "status":
+                        self.assertEqual(backend.calls[-1][0], "/v1/consolidation/review/" + name)
 
                 _, denied = call(origin, "dream_apply", PROPOSAL, apply=True, token=reviewer)
                 self.assertTrue(denied["result"]["isError"])
                 self.assertNotIn("fixture-only private rejection", json.dumps(denied))
                 self.assertEqual(backend.applied, 0)
-                backend.approved = True
-                wrong = {**PROPOSAL, "proposal_digest": "e" * 64}
+                self.assertFalse(any(path.endswith("/apply") for path, *_ in backend.calls))
+                receipt = Path(directory) / "approval.json"
+                receipt.write_text(json.dumps(SIGNED))
+                receipt.chmod(0o400)
+                wrong = {**PROPOSAL, "digest": "sha256:" + "e" * 64}
                 self.assertTrue(call(origin, "dream_apply", wrong, apply=True, token=reviewer)[1]["result"]["isError"])
                 self.assertEqual(backend.applied, 0)
                 _, accepted = call(origin, "dream_apply", PROPOSAL, apply=True, token=reviewer)
@@ -226,16 +229,16 @@ class LifecycleBridgeTests(unittest.TestCase):
                 self.assertFalse(accepted["result"]["isError"])
                 self.assertEqual(accepted, replayed)
                 self.assertEqual(backend.applied, 1)
-                backend.approved = False
+                receipt.unlink()
                 self.assertTrue(call(origin, "dream_apply", PROPOSAL, apply=True, token=reviewer)[1]["result"]["isError"])
 
     def test_authenticated_daemon_redirect_is_never_followed(self):
         with tempfile.TemporaryDirectory(prefix="bridge-credentials-") as directory, daemon() as backend:
             with bridge(backend, credentials(Path(directory))) as origin:
                 backend.redirect = True
-                _, response = call(origin, "dream_status", {}, token=INPUT_KEYS["lifecycle"])
+                _, response = call(origin, "dream_preview", {}, token=INPUT_KEYS["lifecycle"])
                 self.assertTrue(response["result"]["isError"])
-                self.assertEqual([path for path, _, _ in backend.calls], ["/v1/lifecycle/dream/status"])
+                self.assertEqual([path for path, *_ in backend.calls], ["/v1/consolidation/review/preview"])
 
 
 if __name__ == "__main__":

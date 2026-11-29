@@ -105,8 +105,11 @@ def test_memoryd_lifecycle_fixture_renderer_uses_disposable_volume_and_distinct_
     assert bridge["env"]["clear"]["CODEX_MEMORYD_MCP_BIND"] == "172.30.86.1:18090"
     assert "172.30.86.1:18090/healthz" in bridge["options"]["health-cmd"]
     credential_paths = {path for key, path in bridge["env"]["clear"].items() if key.endswith("_TOKEN_FILE")}
-    assert len(credential_paths) == 4
+    assert len(credential_paths) == 3
     assert all(any(mount.endswith(":" + path + ":ro") for mount in bridge["volumes"]) for path in credential_paths)
+    approval_path = bridge["env"]["clear"]["CODEX_MEMORYD_MCP_APPROVAL_FILE"]
+    assert approval_path == "/run/secrets/memoryd-approvals/approval.json"
+    assert any(mount.endswith("/approvals:/run/secrets/memoryd-approvals:ro") for mount in bridge["volumes"])
     assert "CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE" not in bridge["env"]["clear"]
     assert baseline["memoryd"]["volumes"] == ["codex-memoryd-data:/data"]
     assert len(baseline["memoryd-mcp"]["volumes"]) == 1
