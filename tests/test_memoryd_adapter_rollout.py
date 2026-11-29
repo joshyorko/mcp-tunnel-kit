@@ -385,13 +385,19 @@ def test_backend_candidate_and_rollback_keep_the_fence(rollout_state, monkeypatc
 
     def docker(argv):
         if argv[1] == 'volume':
-            return json.dumps([{'Name': argv[-1], 'Driver': 'local',
+            return json.dumps([{'Name': argv[-1], 'Driver': 'local', 'Scope': 'local',
                                 'Labels': {'mcp-control-plane.memoryd-rollout': rollout_id}}]).encode()
+        if argv[1] == 'ps':
+            return b''
+        if argv[1] == 'run':
+            assert '--read-only' in argv and 'none' in argv
+            return ('a' * 64 + '  /data/memory.db\n').encode()
         return json.dumps([live]).encode()
 
     monkeypatch.setattr(host, 'run', docker)
     for phase, image in (('candidate', candidate), ('rollback', host.MEMORYD_IMAGE)):
-        request = {'rollout_id': rollout_id, 'phase': phase, 'image': image}
+        request = {'rollout_id': rollout_id, 'phase': phase, 'image': image,
+                   'release_image': candidate, 'backup_sha256': 'a' * 64}
         assert host.memoryd_rollout_backend(request)['status'] == 'switch-recorded'
         live.update(Config={'Image': image}, State={'Health': {'Status': 'healthy'}},
                     Mounts=[{'Destination': '/data', 'Name': 'wrong-volume'}])
@@ -418,7 +424,8 @@ def test_backend_runner_reboots_only_memoryd_after_fence_admits(tmp_path, monkey
     monkeypatch.setattr(deploy, 'remote', remote)
     monkeypatch.setattr(deploy, 'kamal_rollout_reboot',
                         lambda *args, accessory: calls.append(accessory))
-    deploy.kamal_rollout_switch_backend(config, rollout_id, 'fixture', phase='candidate')
+    deploy.kamal_rollout_switch_backend(config, rollout_id, 'fixture', phase='candidate',
+                                       backup_sha256='a' * 64, release_image='fixture')
     assert calls == ['memoryd-rollout-backend-prepare', 'memoryd', 'wait',
                      'memoryd-rollout-backend-verify']
 
@@ -439,7 +446,8 @@ def test_backend_finish_preserves_read_app_and_records_selected_pin(rollout_stat
     path, intent, _ = host._memoryd_rollout_intent(request)
     image = host.MEMORYD_IMAGE if phase == 'rollback' else 'ghcr.io/joshyorko/codex-memoryd@sha256:' + 'f' * 64
     selected = {'phase': phase, 'image': image, 'volume': f"codex-memoryd-{request['rollout_id']}-{phase}"}
-    intent['backend_switch'] = selected
+    intent['backend_switch'] = {**selected, 'release_image': 'ghcr.io/joshyorko/codex-memoryd@sha256:' + 'f' * 64,
+                                'backup_sha256': 'a' * 64}
     host.write(path, intent)
     monkeypatch.setattr(host, 'run', lambda argv: json.dumps([{
         'Config': {'Image': image}, 'State': {'Health': {'Status': 'healthy'}},
@@ -463,3 +471,124 @@ def test_backend_finish_preserves_read_app_and_records_selected_pin(rollout_stat
         'memoryd_image': image, 'persistent_volume': selected['volume'],
     })
     assert host.memoryd_rollout_release_check(request)['safe_to_release'] is True
+
+
+@pytest.mark.parametrize('phase', ['candidate', 'rollback'])
+def test_protected_backend_caller_finishes_under_fence(rollout_state, monkeypatch, phase):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from test_kamal_model import manifest, profile
+
+    request = rollout_state['request']
+    rollout_id = request['rollout_id']
+    release = 'sha256:' + 'f' * 64
+    candidate = 'ghcr.io/joshyorko/codex-memoryd@' + release
+    baseline = {'manifest': manifest(), 'candidate_adapter_sha256': rollout_state['digest'], 'prior': {
+        'status': 'captured', 'backend_image': host.MEMORYD_IMAGE,
+        'adapter_image': rollout_state['image'], 'adapter_sha256': 'b' * 64,
+    }}
+    for key, value in {
+        'GITHUB_REPOSITORY': 'joshyorko/mcp-tunnel-kit-deploy',
+        'GITHUB_WORKFLOW_REF': 'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/memoryd-backend-migration.yml@refs/heads/main',
+        'GITHUB_REF': 'refs/heads/main', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+        'GITHUB_ACTOR': 'joshyorko', 'GITHUB_TRIGGERING_ACTOR': 'joshyorko',
+        'RUNNER_NAME': 'pi5-01-mcp-control-plane',
+    }.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(deploy, 'LOCAL_CONFIGURED', False)
+    monkeypatch.setattr(deploy, 'profile', profile)
+    host.memoryd_rollout_begin(request)
+    live = {}
+    calls = []
+    locked = False
+
+    @contextmanager
+    def lock(selected):
+        nonlocal locked
+        assert selected == rollout_id
+        locked = True
+        try:
+            yield
+        finally:
+            locked = False
+
+    def docker(argv):
+        if argv[1] == 'volume':
+            return json.dumps([{'Name': argv[-1], 'Driver': 'local', 'Scope': 'local',
+                                'Labels': {'mcp-control-plane.memoryd-rollout': rollout_id}}]).encode()
+        if argv[1] == 'ps':
+            return b''
+        if argv[1] == 'run':
+            assert '--read-only' in argv and 'none' in argv
+            return ('a' * 64 + '  /data/memory.db\n').encode()
+        return json.dumps([live]).encode()
+
+    def reboot(config, selected, docker_config, *, accessory):
+        assert locked and selected == rollout_id and accessory == 'memoryd'
+        backend = json.loads(config.read_text())['accessories']['memoryd']
+        live.update(Config={'Image': backend['image']}, State={'Health': {'Status': 'healthy'}},
+                    Mounts=[{'Destination': '/data', 'Name': backend['volumes'][0].split(':')[0]}])
+
+    def remote(action, data=None):
+        assert locked
+        calls.append(action)
+        if action == 'memoryd-rollout-backend-prepare':
+            return host.memoryd_rollout_backend(data)
+        if action == 'memoryd-rollout-backend-verify':
+            return host.memoryd_rollout_backend(data, verify=True)
+        if action == 'memoryd-rollout-finish':
+            return host.memoryd_rollout_finish(data)
+        if action == 'memoryd-rollout-release-check':
+            return host.memoryd_rollout_release_check(data)
+        if action == 'memoryd-rollout-backend-baseline':
+            return baseline
+        if action == 'anonymous-docker-config':
+            return {'path': '/fixture/docker'}
+        assert action == 'wait'
+
+    monkeypatch.setattr(host, 'run', docker)
+    monkeypatch.setattr(host, '_memoryd_rollout_live_adapter', lambda: {
+        'adapter_sha256': 'b' * 64, 'image': rollout_state['image'],
+        'state': 'running', 'health': 'healthy'})
+    monkeypatch.setattr(host, '_memoryd_rollout_executor_accept', lambda: {'status': 'PASS'})
+    monkeypatch.setattr(host, 'memoryd_health', lambda: {
+        'status': 'PASS', 'adapter_sha256': 'b' * 64, 'adapter_image': rollout_state['image'],
+        'memoryd_image': live['Config']['Image'], 'persistent_volume': live['Mounts'][0]['Name']})
+    monkeypatch.setattr(deploy, 'memoryd_rollout_recovery_lock', lock)
+    monkeypatch.setattr(deploy, 'kamal_rollout_reboot', reboot)
+    monkeypatch.setattr(deploy, 'remote', remote)
+
+    def release_lock(config, operation, selected, docker_config):
+        assert locked and operation == 'release' and selected == rollout_id
+        assert calls[-1] == 'memoryd-rollout-release-check'
+
+    monkeypatch.setattr(deploy, 'kamal_rollout_lock', release_lock)
+    args = SimpleNamespace(local=False, approve_memoryd_backend=True, rollout_id=rollout_id,
+                           memoryd_release_digest=release, memoryd_backend_phase='candidate',
+                           memoryd_backup_sha256='a' * 64,
+                           memoryd_adapter_sha256=rollout_state['digest'])
+    with monkeypatch.context() as untrusted:
+        untrusted.setenv('GITHUB_TRIGGERING_ACTOR', 'someone-else')
+        with pytest.raises(ValueError, match='approved private dispatch'):
+            deploy.protected_memoryd_backend_switch(args)
+    assert not calls
+    args.memoryd_backup_sha256 = 'c' * 64
+    with pytest.raises(ValueError, match='reviewed backup'):
+        deploy.protected_memoryd_backend_switch(args)
+    assert not live
+    args.memoryd_backup_sha256 = 'a' * 64
+    if phase == 'rollback':
+        with monkeypatch.context() as changed:
+            changed.setattr(host, '_verify_registered_memoryd_app', lambda: {'id': 'changed'})
+            with pytest.raises(ValueError, match='read app identity'):
+                deploy.protected_memoryd_backend_switch(args)
+        assert (rollout_state['state'] / 'memoryd-adapter-rollouts' / 'active.json').exists()
+        args.memoryd_backend_phase = 'rollback'
+        args.memoryd_release_digest = 'sha256:' + 'e' * 64
+        with pytest.raises(ValueError, match='rollback pins differ'):
+            deploy.protected_memoryd_backend_switch(args)
+        args.memoryd_release_digest = release
+    result = deploy.protected_memoryd_backend_switch(args)
+    assert result['status'] == ('complete' if phase == 'candidate' else 'aborted')
+    assert result['identity_preserved'] is True
+    assert not (rollout_state['state'] / 'memoryd-adapter-rollouts' / 'active.json').exists()
