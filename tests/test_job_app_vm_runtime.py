@@ -85,3 +85,37 @@ class VMRuntimeTest(unittest.TestCase):
         runtime.runtime_action("apply", "a" * 40, attempt="1:2", **hooks)
         runtime.runtime_action("rollback", "a" * 40, attempt="1:2", **hooks)
         self.assertTrue(all(states.values()))
+
+
+def test_loopback_preflight_reports_missing_backend_credentials_without_bindings(tmp_path):
+    import job_app_vm_runtime as runtime
+
+    root = tmp_path / "job-apps"
+    assert runtime.missing_machine_credentials(root) == ["tracker", "easy_apply"]
+    root.mkdir(mode=0o700)
+    tracker = root / runtime.MACHINE_CREDS["tracker"]
+    tracker.write_text("disposable-" + "x" * 32)
+    tracker.chmod(0o600)
+    assert runtime.missing_machine_credentials(root) == ["easy_apply"]
+    target = root / runtime.MACHINE_CREDS["easy_apply"]
+    target.symlink_to(tracker)
+    with unittest.TestCase().assertRaisesRegex(ValueError, "unsafe"):
+        runtime.missing_machine_credentials(root)
+
+
+def test_vm_loopback_preflight_needs_no_executor_account_receipt(tmp_path, monkeypatch):
+    import vm_deploy_host
+    import job_app_vm_runtime as runtime
+
+    monkeypatch.setattr(vm_deploy_host, 'STATE', tmp_path)
+    assert vm_deploy_host.job_app_loopback_check() == {
+        'status': 'blocked', 'reason': 'machine-backend-credentials-missing',
+        'missing': ['tracker', 'easy_apply'],
+    }
+    root = tmp_path / "job-apps"
+    root.mkdir(mode=0o700)
+    for name in runtime.MACHINE_CREDS.values():
+        value = root / name
+        value.write_text("disposable-" + "x" * 32)
+        value.chmod(0o600)
+    assert vm_deploy_host.job_app_loopback_check() == {'status': 'present'}

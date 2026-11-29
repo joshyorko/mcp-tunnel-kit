@@ -360,3 +360,15 @@ def test_executor_loopback_rejects_shared_addresses_and_catalog_drift():
                     {"inbound_token": INBOUND}, {"read_tools": ("public_search_status",)}):
         with unittest.TestCase().assertRaises(ValueError):
             bridge.create_app(**{**args, **invalid})
+
+
+def test_full_tracker_bridge_targets_native_oauth_endpoint_only():
+    from job_app_executor import loopback_catalog
+
+    args = dict(inbound_token=None, upstream_token=UPSTREAM, read_tools=loopback_catalog("tracker"),
+                subnet="127.0.0.1/32", gateway="127.0.0.1", port=8091,
+                executor_loopback=True)
+    assert len(bridge.create_app("http://100.90.0.1:18091/mcp", **args).router.routes()) == 1
+    for bad in ("http://100.90.0.1:18091/mcp/private-read", "http://100.90.0.1:18092/mcp"):
+        with unittest.TestCase().assertRaises(ValueError):
+            bridge.create_app(bad, **args)

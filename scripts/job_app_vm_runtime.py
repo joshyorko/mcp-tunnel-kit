@@ -1,7 +1,9 @@
 """Validate the two VM bridge units against the topology and tool contract."""
 import ipaddress
-from pathlib import PurePosixPath
+import os
+from pathlib import Path, PurePosixPath
 import re
+import stat
 
 from job_app_executor import APP_CONTRACTS
 
@@ -9,6 +11,33 @@ VM_UNIT = {"tracker": "mcp-job-tracker.service", "easy_apply": "mcp-job-easy-app
 PI_PORT = {"tracker": 18091, "easy_apply": 18092}
 PI_PATH = {"tracker": "/mcp/private-read", "easy_apply": "/mcp"}
 DOCKER_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+MACHINE_CREDS = {app: f"{app}-upstream-token" for app in VM_UNIT}
+
+
+def missing_machine_credentials(root):
+    """Check the existing owner-only bridge store without opening credential files."""
+    root = Path(root)
+    owner = os.getuid()
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return list(MACHINE_CREDS)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or stat.S_IMODE(info.st_mode) != 0o700:
+        raise ValueError("Job bridge credential directory is unsafe")
+    missing = []
+    for app, name in MACHINE_CREDS.items():
+        try:
+            info = (root / name).lstat()
+        except FileNotFoundError:
+            missing.append(app)
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
+                or not 32 <= info.st_size <= 16384):
+            raise ValueError("Job bridge credential file is unsafe")
+    return missing
 
 
 def _path(value):

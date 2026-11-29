@@ -177,9 +177,14 @@ publish either port or bind it to the VM gateway. Verify access from Executor
 and denial from a separate peer on both address families before migration.
 The existing route workflow still uses the account-backed contract.
 
-The loopback source uses no Executor app accounts. Easy Apply's catalog is
-pinned to the full deployed Actions tool set and retains Executor approval
-for consequential operations. Tracker's current private endpoint serves
-seven reads. Its full native catalog requires a backend identity authorized
-for the Rails write scopes. Both bridges still require their existing
-backend authentication and the live VM-only Pi admission check.
+The loopback source uses no Executor app accounts. It pins both full tool
+catalogs and retains Executor approval for actions outside the known read
+sets. The Tracker bridge uses the native OAuth endpoint for its full
+catalog. Its existing private endpoint still exposes seven reads.
+
+The protected workflow's loopback check reads the Pi route admission and
+checks metadata for `tracker-upstream-token` and `easy_apply-upstream-token`
+in the VM's existing owner-private job-app store. It never opens these
+files or reads an Executor account binding. Tracker requires a production
+issuer that can provide the Rails read and write scopes. The check does
+not activate the routes or establish that a present credential is valid.

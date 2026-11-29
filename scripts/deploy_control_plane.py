@@ -79,7 +79,7 @@ def _private_memoryd_writer_dispatch(env):
     )
 
 
-JOB_ROUTE_OPERATIONS = ('job-app-route-deploy', 'job-app-route-recover')
+JOB_ROUTE_OPERATIONS = ('job-app-route-deploy', 'job-app-route-recover', 'job-app-loopback-check')
 
 
 def private_job_route_dispatch(env):
@@ -1934,6 +1934,20 @@ def job_apps_workflow(operation, directory, *, route_attempt=None):
     return {**operate(operation,lock_manifest,pi=pi,vm=vm),
             'github_owner_approval_rule':env_review}
 
+
+def job_app_loopback_check(attempt):
+    from job_app_release import ForcedSSH
+
+    generation = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    pi = ForcedSSH(DEFAULT_SSH.parent / 'job-apps', route_only=True)
+    try:
+        admission = pi('check', {'generation': generation, 'attempt': attempt})
+        pi_ready = admission.get('status') == 'ready'
+    except (OSError, ValueError, TimeoutError, RuntimeError, subprocess.SubprocessError):
+        pi_ready = False
+    vm = remote('job-app-loopback-check')
+    return {'status': 'check-complete', 'pi_admission': pi_ready, 'vm': vm}
+
 def execute(args):
     memoryd_writer = getattr(args,'approve_memoryd_writer',False)
     if memoryd_writer and (args.operation!='memoryd-upgrade' or args.local or LOCAL_CONFIGURED
@@ -1991,6 +2005,8 @@ def execute(args):
                        os.environ.get('GITHUB_RUN_ID','')+':'+os.environ.get('GITHUB_RUN_ATTEMPT',''))
             if not re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', attempt or ''):
                 raise ValueError('Exact Job App route attempt required')
+            if args.operation == 'job-app-loopback-check':
+                return job_app_loopback_check(attempt)
             return job_apps_workflow('recover' if recovery else 'deploy',directory,route_attempt=attempt)
         if args.operation == 'job-app-route-check':
             from job_app_route_probe import check_source

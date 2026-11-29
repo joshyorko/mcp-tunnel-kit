@@ -4611,6 +4611,20 @@ def job_app_origin_policy():
     return {'enabled': row['phase']=='accepted' or row['before']}
 
 
+
+def job_app_loopback_check():
+    from job_app_vm_runtime import missing_machine_credentials
+
+    try:
+        missing = missing_machine_credentials(STATE / 'job-apps')
+    except (OSError, ValueError):
+        return {'status': 'blocked', 'reason': 'unsafe-machine-credential-store'}
+    # No job account binding, provider, credential value, or application call is
+    # involved. Presence does not prove a valid bearer or bridge isolation.
+    if missing:
+        return {'status': 'blocked', 'reason': 'machine-backend-credentials-missing', 'missing': missing}
+    return {'status': 'present'}
+
 def job_app_runtime(data):
     # Use only this VM's owner-managed, fixed app units and credentials.
     import compose_control as c
@@ -4821,6 +4835,7 @@ def main():
     elif action=='job-app-origin-policy':result=job_app_origin_policy()
     elif action=='job-app-origins-exact':result={'compatible':_job_app_live_origins()==data}
     elif action=='job-app-origins-compatible':result={'compatible':_job_app_origins_compatible(data,NETWORK['gateway'])}
+    elif action=='job-app-loopback-check':result=job_app_loopback_check()
     elif action=='job-app-runtime':
         try:result=job_app_runtime(data)
         except Exception:result={'status':'blocked','reason':'vm-job-app-runtime-unready'}

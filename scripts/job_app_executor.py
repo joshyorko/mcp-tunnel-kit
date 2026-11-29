@@ -70,9 +70,19 @@ EASY_APPLY_FULL_CATALOG = (
 )
 
 
+TRACKER_WRITE_TOOLS = (
+    "refresh_source",
+    "request_opportunity_approval",
+    "request_opportunity_hold",
+    "request_opportunity_pass",
+)
+
+
 def loopback_catalog(app: str) -> tuple[str, ...]:
     spec = contract(app)
-    return EASY_APPLY_FULL_CATALOG if app == "easy_apply" else spec["readonly_tools"]
+    if app == "easy_apply":
+        return EASY_APPLY_FULL_CATALOG
+    return spec["readonly_tools"] + TRACKER_WRITE_TOOLS
 
 
 def contract(app: str) -> dict:
@@ -121,11 +131,6 @@ def loopback_endpoint(app: str) -> str:
 
 def loopback_app_source(app: str) -> str:
     """Use Executor's native account-free MCP router for the fixed local bridge."""
-    from compose_control import codex_app_source
-
-    source = codex_app_source(loopback_endpoint(app))
-    if app == "tracker":
-        return source
     # Reuse the same approval wrapper as Devsy for actions that can mutate state.
     reads = json.dumps(list(contract(app)["readonly_tools"]))
     return f"""import {{ defineApp, withApprovals }} from "apps"

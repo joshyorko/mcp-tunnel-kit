@@ -58,8 +58,10 @@ def private_file(path):
         return data.decode()
 
 
-def job_app_host(url, listen_port):
+def job_app_host(url, listen_port, *, executor_loopback=False):
     if url.scheme == 'http' and ipaddress.ip_address(url.host) in TAILNET:
+        if executor_loopback and listen_port == 8091:
+            return '127.0.0.1:3332' if (url.port, url.raw_path) == (18091, '/mcp') else None
         return JOB_APP_ROUTES.get((listen_port, url.port, url.raw_path))
     return None
 
@@ -90,7 +92,7 @@ def create_app(endpoint, inbound_token, upstream_token, read_tools, *, subnet, g
     requires an exclusive container network namespace and retains backend auth.
     """
     destination = private_endpoint(endpoint, listen_port=port)
-    upstream_host = job_app_host(destination, port)
+    upstream_host = job_app_host(destination, port, executor_loopback=executor_loopback)
     if not isinstance(read_tools, (list, tuple)):
         raise ValueError('An explicit read tool allowlist is required')
     if executor_loopback:
