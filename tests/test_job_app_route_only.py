@@ -106,3 +106,52 @@ def test_running_executor_with_exact_origins_is_not_restored_until_smoke_passes(
 
     assert not deploy_control_plane.route_executor_restored(receipt, remote, unhealthy)
     assert deploy_control_plane.route_executor_restored(receipt, remote, lambda _: None)
+
+
+def test_socket_route_preflight_refusal_never_reboots_or_uses_old_route(monkeypatch, tmp_path):
+    import deploy_control_plane as deploy
+
+    requests = []
+    def remote(action, data=None):
+        requests.append((action, data))
+        if action == "current":
+            return {"authority": "kamal", "manifest": {"images": {"executor": deploy.PINNED_WORKING_EXECUTOR}}}
+        return {"status": "blocked", "reason": "socket-peer-or-image-receipt-missing"}
+
+    monkeypatch.setattr(deploy, "remote", remote)
+    assert deploy.job_app_socket_workflow("deploy", "10:1", tmp_path) == {
+        "status": "prerequisites-blocked", "reason": "socket-peer-or-image-receipt-missing",
+    }
+    assert requests == [
+        ("current", None),
+        ("job-app-socket-runtime", {"phase": "check", "attempt": "10:1"}),
+    ]
+
+
+def test_socket_recovery_restores_origins_before_apps(monkeypatch, tmp_path):
+    import json
+
+    import deploy_control_plane as deploy
+
+    phases = []
+    def remote(action, data=None):
+        if action == "current":
+            return {"authority": "kamal", "manifest": {"images": {"executor": deploy.PINNED_WORKING_EXECUTOR}}}
+        assert action == "job-app-socket-runtime"
+        phase = data["phase"]
+        phases.append(phase)
+        return {"status": "ready", "origins": [], "baseline": {}}
+
+    conf = tmp_path / "deploy.json"
+    conf.write_text(json.dumps({"accessories": {"executor": {"env": {"clear": {
+        "EXECUTOR_URL_ALLOW_HTTP_ORIGINS": "[]",
+    }}}}}))
+    monkeypatch.setattr(deploy, "remote", remote)
+    monkeypatch.setattr(deploy, "configuration", lambda *a, **k: conf)
+    monkeypatch.setattr(deploy, "route_executor_restored", lambda *args: "reboot" in phases)
+    monkeypatch.setattr(deploy, "kamal", lambda *args: phases.append("reboot"))
+    monkeypatch.setattr(deploy, "smoke", lambda *args: None)
+    original = deploy.remote
+    monkeypatch.setattr(deploy, "remote", lambda action, data=None: {} if action == "wait" else original(action, data))
+    assert deploy.job_app_socket_workflow("recover", "10:1", tmp_path) == {"status": "rolled-back"}
+    assert phases == ["stop", "reboot", "restore", "finish"]

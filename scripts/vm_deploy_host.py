@@ -4599,6 +4599,13 @@ def _job_app_origins_enabled(gateway):
 
 
 def job_app_origin_policy():
+    socket_receipt=STATE/'job-apps/socket-cutover.json'
+    if socket_receipt.exists() or socket_receipt.is_symlink():
+        socket_phase=json.loads(private(socket_receipt))['phase']
+        if socket_phase not in {'pending','accepted','rolled-back'}:
+            raise ValueError('Unrecognized socket rollout receipt')
+        if socket_phase in {'pending','accepted'}:
+            return {'enabled':False,'socket_cutover':socket_phase}
     receipt=STATE/'job-apps/origins.json'
     if not receipt.exists() and not receipt.is_symlink():
         return {'enabled':False}
@@ -4611,6 +4618,141 @@ def job_app_origin_policy():
     return {'enabled': row['phase']=='accepted' or row['before']}
 
 
+
+def job_app_socket_runtime(data):
+    from job_app_executor import loopback_endpoint
+    from job_app_socket_cutover import source_snapshot, reconcile_sources, discover
+    from job_app_vm_runtime import SOCKET_BRIDGE_NAME, socket_bridge_command
+    import compose_control as control
+
+    root = STATE / 'job-apps'
+    identity = root / 'socket-peer'
+    journal = root / 'socket-cutover.json'
+    phase = data['phase']
+    attempt = data['attempt']
+    if phase not in {'check', 'begin', 'start', 'verify', 'commit', 'restore', 'stop', 'finish'} or not re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', attempt):
+        raise ValueError('Invalid socket route request')
+    existing = json.loads(private(journal)) if journal.exists() else None
+
+    def components():
+        _, groups, _ = inspect()
+        executor = groups['kamal']['executor']
+        runtime = groups['kamal']['schema-proxy']
+        if (not executor or not runtime or not executor['State']['Running']
+                or executor['HostConfig']['NetworkMode'] != NETWORK['name']
+                or executor['HostConfig']['PortBindings'] != {'4312/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '4312'}]}
+                or not runtime['State']['Running']):
+            raise ValueError('Executor namespace inventory differs')
+        return executor, runtime
+
+    def bridge():
+        ids = run(['docker','ps','-aq','--filter',f'name=^/{SOCKET_BRIDGE_NAME}$']).decode().split()
+        if not ids:
+            return None
+        if len(ids) != 1:
+            raise ValueError('Ambiguous bridge identity')
+        row, = json.loads(run(['docker','inspect',ids[0]]))
+        if row['Config']['Labels'].get('org.mcp.job-socket-attempt') != attempt:
+            raise ValueError('Unrelated socket bridge already exists')
+        return row
+
+    def executor_session():
+        os.environ['EXECUTOR_URL'] = 'http://127.0.0.1:4312'
+        os.environ['EXECUTOR_PAT_FILE'] = str(STATE / 'secrets/executor-pat')
+        return control.executor_session()
+
+    if phase in {'check', 'begin'}:
+        if existing and existing['phase'] != 'rolled-back':
+            return {'status':'blocked','reason':'socket-rollout-already-journaled'}
+        try:
+            _verify_private_directory(identity)
+            for name in ('ssh_config', 'known_hosts', 'identity'):
+                info = (identity / name).lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1:
+                    raise ValueError
+            release = json.loads(private(identity / 'release.json'))
+            if (set(release) != {'tracker', 'easy_apply', 'peer_verified'}
+                    or release['peer_verified'] is not True
+                    or not all(re.fullmatch(r'sha256:[a-f0-9]{64}',release[app]) for app in ('tracker','easy_apply'))):
+                raise ValueError
+        except (OSError, ValueError, TypeError):
+            return {'status':'blocked','reason':'socket-peer-or-image-receipt-missing'}
+        executor, runtime = components()
+        if bridge() is not None:
+            raise ValueError('Socket bridge already exists')
+        http, _ = executor_session()
+        sources = source_snapshot(http, NETWORK['gateway'])
+        if phase == 'begin':
+            source = data['source']
+            required = {'job_app_ssh_bridge.py','job_app_unix_forward.py','job_app_executor.py'}
+            if set(source) != required or not all(isinstance(v,str) and 0 < len(v) < 100000 for v in source.values()):
+                raise ValueError('Invalid reviewed bridge payload')
+            stage = root / ('socket-source-' + attempt.replace(':','-'))
+            stage.mkdir(mode=0o700, exist_ok=False)
+            for name, content in source.items():
+                with (stage / name).open('x') as stream:
+                    stream.write(content)
+            write(journal, {'phase':'pending','attempt':attempt,'origins':_job_app_live_origins(),
+                            'baseline':snapshot(cas_retired=True),'runtime':runtime['Image'],
+                            'stage':str(stage),'sources':sources})
+        return {'status':'ready'}
+
+    if not existing or existing['attempt'] != attempt or existing['phase'] not in {'pending','accepted','rolled-back'}:
+        raise ValueError('No matching socket route journal')
+    if existing['phase'] == 'rolled-back':
+        if phase in {'restore','stop','finish'}:
+            return {'status':'ready','origins':existing['origins'],'baseline':existing['baseline']}
+        raise ValueError('Socket route already rolled back')
+    if phase == 'start':
+        executor, runtime = components()
+        if runtime['Image'] != existing['runtime']:
+            raise ValueError('Socket bridge runtime changed')
+        if bridge() is None:
+            cmd = socket_bridge_command(executor['Id'],runtime['Image'],existing['stage'],str(identity),
+                                        uid=os.getuid(),gid=os.getgid())
+            cmd[2:2] = ['--label', f'org.mcp.job-socket-attempt={attempt}']
+            run(cmd)
+    if phase in {'start','verify','commit'}:
+        executor, _ = components()
+        row = bridge()
+        if (not row or not row['State']['Running'] or row['HostConfig']['PortBindings']
+                or row['HostConfig']['NetworkMode'] != 'container:' + executor['Id']):
+            raise ValueError('Socket bridge namespace isolation failed')
+        addresses = executor['NetworkSettings']['Networks'][NETWORK['name']]
+        peer_addresses = [addresses[key] for key in ('IPAddress','GlobalIPv6Address') if addresses.get(key)]
+        if not peer_addresses:
+            raise ValueError('No shared-network peer address to test')
+        denied = r'''
+import socket,sys
+for host in sys.argv[1:]:
+ for port in (8091,8092):
+  try:
+   with socket.create_connection((host,port),2): pass
+  except OSError: continue
+  raise SystemExit(1)
+'''
+        _, runtime = components()
+        run(['docker','exec',runtime['Id'],'/usr/local/bin/python3','-c',denied,*peer_addresses],20)
+        if phase != 'start':
+            http, session = executor_session()
+            if phase == 'verify':
+                reconcile_sources(http, existing['sources'])
+            counts = discover(session)
+            if phase == 'commit':
+                write(journal,{**existing,'phase':'accepted'})
+            return {'status':'ready','catalogs':counts}
+    if phase == 'restore':
+        http, _ = executor_session()
+        reconcile_sources(http,existing['sources'],restore=True)
+    if phase == 'stop':
+        row = bridge()
+        if row:
+            run(['docker','rm','-f',row['Id']])
+    if phase == 'finish':
+        if bridge() or _job_app_live_origins() != existing['origins']:
+            raise ValueError('Socket route rollback read-back differs')
+        write(journal,{**existing,'phase':'rolled-back'})
+    return {'status':'ready','origins':existing['origins'],'baseline':existing['baseline']}
 
 def job_app_loopback_check():
     from job_app_vm_runtime import missing_machine_credentials
@@ -4783,7 +4925,7 @@ def main():
                         'devsy-tap-reconcile-plan','devsy-tap-reconcile',
                         'devsy-tap-rollback-plan','devsy-tap-rollback'):
         STORE.mkdir(mode=0o700,exist_ok=True)
-    data=json.load(sys.stdin) if action in ('job-app-origins-exact','job-app-origins-compatible','job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
+    data=json.load(sys.stdin) if action in ('job-app-socket-runtime','job-app-origins-exact','job-app-origins-compatible','job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
     if action == 'backup':
         raw = sys.stdin.read()
         data = json.loads(raw) if raw else {}
@@ -4835,6 +4977,7 @@ def main():
     elif action=='job-app-origin-policy':result=job_app_origin_policy()
     elif action=='job-app-origins-exact':result={'compatible':_job_app_live_origins()==data}
     elif action=='job-app-origins-compatible':result={'compatible':_job_app_origins_compatible(data,NETWORK['gateway'])}
+    elif action=='job-app-socket-runtime':result=job_app_socket_runtime(data)
     elif action=='job-app-loopback-check':result=job_app_loopback_check()
     elif action=='job-app-runtime':
         try:result=job_app_runtime(data)

@@ -224,7 +224,7 @@ def lock():
 
 def remote_source():
     bootstrap='import sys,types\n'
-    for name in ('instance_profile','coordination_policy','prepare_recovery_generation','devsy_vm_bootstrap','scope_binding_rebind','bridge_kubectl_path','compose_control','native_drift','job_app_route_probe','job_app_executor','job_app_vm_runtime'):
+    for name in ('instance_profile','coordination_policy','prepare_recovery_generation','devsy_vm_bootstrap','scope_binding_rebind','bridge_kubectl_path','compose_control','native_drift','job_app_route_probe','job_app_executor','job_app_vm_runtime','job_app_socket_cutover'):
         source=(ROOT/'scripts'/(name+'.py')).read_text()
         bootstrap+=('_module=types.ModuleType('+repr(name)+')\n'
                     +'_module.__file__='+repr(str(ROOT/'scripts'/(name+'.py')))+'\n'
@@ -368,7 +368,7 @@ _PROFILE_POLICY = object()
 _JOB_ORIGINS_DEFAULT = object()
 
 
-def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=None,coordination_policy_dir=_PROFILE_POLICY,cas_retired=False,job_app_origins=_JOB_ORIGINS_DEFAULT,memoryd_writer=False):
+def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=None,coordination_policy_dir=_PROFILE_POLICY,cas_retired=False,job_app_origins=_JOB_ORIGINS_DEFAULT,memoryd_writer=False,job_app_executor_loopback=False):
     selected = profile()
     if coordination_policy_dir is not _PROFILE_POLICY:
         selected.pop('cas_coordination_policy_dir', None)
@@ -377,6 +377,8 @@ def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=N
     if job_app_origins is _JOB_ORIGINS_DEFAULT:
         job_app_origins=None
         desired=remote('job-app-origin-policy')
+        if desired.get('socket_cutover') in {'pending','accepted'}:
+            raise ValueError('Recover the socket route before a generic Executor replacement')
         if desired.get('enabled') is True:
             gateway=selected['network']['gateway']
             job_app_origins={'tracker':f'http://{gateway}:8091','easy_apply':f'http://{gateway}:8092'}
@@ -385,6 +387,8 @@ def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=N
         params['memoryd_writer'] = True
     if job_app_origins is not None:
         params['job_app_origins'] = job_app_origins
+    if job_app_executor_loopback:
+        params['job_app_executor_loopback'] = True
     p=Path(directory)/'deploy.yml';p.write_text(render(selected,manifest,**params));p.chmod(0o600);return p
 
 
@@ -1935,18 +1939,81 @@ def job_apps_workflow(operation, directory, *, route_attempt=None):
             'github_owner_approval_rule':env_review}
 
 
-def job_app_loopback_check(attempt):
-    from job_app_release import ForcedSSH
+def job_app_socket_workflow(operation, attempt, directory):
+    """Protected socket migration with an exact pre-change recovery journal."""
+    origins = {"tracker": "http://127.0.0.1:8091", "easy_apply": "http://127.0.0.1:8092"}
+    current = remote('current')
+    if not current or current.get('authority') != 'kamal' or current['manifest']['images']['executor'] != PINNED_WORKING_EXECUTOR:
+        raise ValueError('Job socket route requires the working beta.12 pin')
 
-    generation = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    def vm(phase, **fields):
+        return remote('job-app-socket-runtime', {'phase':phase,'attempt':attempt,**fields})
+
+    def ready(phase, **fields):
+        result = vm(phase, **fields)
+        if result['status'] != 'ready':
+            raise ValueError('Socket route phase refused')
+        return result
+
+    def config(enabled):
+        return configuration(directory, current['manifest'], cas_retired=True,
+                             job_app_origins=origins if enabled else None,
+                             job_app_executor_loopback=enabled)
+
+    def rendered(path):
+        return json.loads(json.loads(path.read_text())['accessories']['executor']['env']['clear']['EXECUTOR_URL_ALLOW_HTTP_ORIGINS'])
+
+    def reboot(path):
+        kamal(path, 'reboot', 'executor')
+        remote('wait', {'owner':'kamal','service':'executor'})
+        smoke(None)
+
+    def recover():
+        try:
+            old = ready('stop')
+            fallback = config(False)
+            if rendered(fallback) != old['origins']:
+                raise ValueError('Rollback renderer differs from recorded origins')
+            if not route_executor_restored({'recovery_baseline':old['baseline'],'recovery_origins':old['origins']}, remote, smoke):
+                reboot(fallback)
+            if not route_executor_restored({'recovery_baseline':old['baseline'],'recovery_origins':old['origins']}, remote, smoke):
+                raise ValueError('Prior Executor runtime not proven')
+            ready('restore')
+            ready('finish')
+        except Exception:
+            return {'status':'recovery-required'}
+        return {'status':'rolled-back'}
+
+    if operation == 'recover':
+        return recover()
+    check = vm('check')
+    if check['status'] != 'ready':
+        return {'status':'prerequisites-blocked','reason':check.get('reason')}
+    from job_app_release import ForcedSSH
+    generation = subprocess.check_output(['git','rev-parse','HEAD'], cwd=ROOT, text=True).strip()
     pi = ForcedSSH(DEFAULT_SSH.parent / 'job-apps', route_only=True)
+    admission = pi('check', {'generation':generation,'attempt':attempt})
+    if admission.get('status') != 'ready':
+        return {'status':'prerequisites-blocked','reason':'pi-admission-not-ready'}
+    if operation == 'check':
+        return {'status':'prerequisites-ready'}
+
+    proposed, fallback = config(True), config(False)
+    if (rendered(proposed) != rendered(fallback) + list(origins.values())
+            or remote('job-app-origins-exact', rendered(fallback)) != {'compatible':True}):
+        raise ValueError('Proposed configuration changes unrelated origins')
+    smoke(None)
+    names = ('job_app_ssh_bridge.py','job_app_unix_forward.py','job_app_executor.py')
+    ready('begin',source={name:(ROOT/'scripts'/name).read_text() for name in names})
     try:
-        admission = pi('check', {'generation': generation, 'attempt': attempt})
-        pi_ready = admission.get('status') == 'ready'
-    except (OSError, ValueError, TimeoutError, RuntimeError, subprocess.SubprocessError):
-        pi_ready = False
-    vm = remote('job-app-loopback-check')
-    return {'status': 'check-complete', 'pi_admission': pi_ready, 'vm': vm}
+        reboot(proposed)
+        ready('start')
+        ready('verify')
+        result = ready('commit')
+        return {'status':'accepted','catalogs':result['catalogs']}
+    except Exception:
+        return recover()
+
 
 def execute(args):
     memoryd_writer = getattr(args,'approve_memoryd_writer',False)
@@ -2005,9 +2072,8 @@ def execute(args):
                        os.environ.get('GITHUB_RUN_ID','')+':'+os.environ.get('GITHUB_RUN_ATTEMPT',''))
             if not re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', attempt or ''):
                 raise ValueError('Exact Job App route attempt required')
-            if args.operation == 'job-app-loopback-check':
-                return job_app_loopback_check(attempt)
-            return job_apps_workflow('recover' if recovery else 'deploy',directory,route_attempt=attempt)
+            operation = 'check' if args.operation == 'job-app-loopback-check' else ('recover' if recovery else 'deploy')
+            return job_app_socket_workflow(operation, attempt, directory)
         if args.operation == 'job-app-route-check':
             from job_app_route_probe import check_source
             return {'check_only':True,'runner':check_source(),'executor_vm':remote('job-app-route-check')}
