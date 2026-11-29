@@ -381,6 +381,12 @@ def test_backend_candidate_and_rollback_keep_the_fence(rollout_state, monkeypatc
     host.memoryd_rollout_begin(rollout_state['request'])
     rollout_id = rollout_state['request']['rollout_id']
     candidate = 'ghcr.io/joshyorko/codex-memoryd@sha256:' + 'f' * 64
+    path, intent, _ = host._memoryd_rollout_intent({'rollout_id': rollout_id})
+    intent.update(backend_release_image=candidate,
+                  backend_prepared={'backup_sha256': 'a' * 64,
+                                    'source_sha256': hashlib.sha256(b'').hexdigest()})
+    host.write(path, intent)
+    monkeypatch.setattr(host, '_memoryd_capture_readonly_snapshot', lambda *args: None)
     live = {}
 
     def docker(argv):
@@ -446,6 +452,8 @@ def test_backend_finish_preserves_read_app_and_records_selected_pin(rollout_stat
     path, intent, _ = host._memoryd_rollout_intent(request)
     image = host.MEMORYD_IMAGE if phase == 'rollback' else 'ghcr.io/joshyorko/codex-memoryd@sha256:' + 'f' * 64
     selected = {'phase': phase, 'image': image, 'volume': f"codex-memoryd-{request['rollout_id']}-{phase}"}
+    intent.update(backend_release_image='ghcr.io/joshyorko/codex-memoryd@sha256:' + 'f' * 64,
+                  backend_prepared={'backup_sha256': 'a' * 64})
     intent['backend_switch'] = {**selected, 'release_image': 'ghcr.io/joshyorko/codex-memoryd@sha256:' + 'f' * 64,
                                 'backup_sha256': 'a' * 64}
     host.write(path, intent)
@@ -474,19 +482,39 @@ def test_backend_finish_preserves_read_app_and_records_selected_pin(rollout_stat
 
 
 @pytest.mark.parametrize('phase', ['candidate', 'rollback'])
-def test_protected_backend_caller_finishes_under_fence(rollout_state, monkeypatch, phase):
+def test_protected_backend_caller_prepares_and_finishes_under_fence(rollout_state, monkeypatch, tmp_path, phase):
     from contextlib import contextmanager
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import sys
     from types import SimpleNamespace
     from test_kamal_model import manifest, profile
 
+    prior_binary = os.environ.get('MEMORYD_V010_BINARY')
+    candidate_binary = os.environ.get('CODEX_MEMORYD_MIGRATION_TEST_BINARY')
+    if not prior_binary or not candidate_binary:
+        pytest.skip('pinned v0.1.0 and v0.1.2 binaries are required for the full backend rehearsal')
+    native_env = {'HOME': str(tmp_path), 'PATH': '/usr/bin:/bin', 'CODEX_MEMORYD_LOG': 'error'}
+
+    def native(binary, database, *args):
+        completed = subprocess.run([binary, '--local', '--db', str(database), *map(str, args)],
+                                   env=native_env, check=True, capture_output=True, timeout=30)
+        return completed.stdout
+
+    source = tmp_path / 'source.db'
+    scope = ('--profile', 'personal', '--workspace', 'dakota-codex-only')
+    native(prior_binary, source, 'conclude', *scope, '--content', 'synthetic fence fixture')
+    original_sha256 = host.file_sha256(source)
     request = rollout_state['request']
     rollout_id = request['rollout_id']
     release = 'sha256:' + 'f' * 64
-    candidate = 'ghcr.io/joshyorko/codex-memoryd@' + release
-    baseline = {'manifest': manifest(), 'candidate_adapter_sha256': rollout_state['digest'], 'prior': {
-        'status': 'captured', 'backend_image': host.MEMORYD_IMAGE,
-        'adapter_image': rollout_state['image'], 'adapter_sha256': 'b' * 64,
-    }}
+    adapter_sha256 = rollout_state['digest']
+    pin = json.loads(rollout_state['pin'].read_text())
+    host.write(rollout_state['pin'], {**pin, 'adapter_sha256': adapter_sha256})
+    current = json.loads(rollout_state['current'].read_text())
+    host.write(rollout_state['current'], {**current, 'manifest': manifest()})
+
     for key, value in {
         'GITHUB_REPOSITORY': 'joshyorko/mcp-tunnel-kit-deploy',
         'GITHUB_WORKFLOW_REF': 'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/memoryd-backend-migration.yml@refs/heads/main',
@@ -495,17 +523,26 @@ def test_protected_backend_caller_finishes_under_fence(rollout_state, monkeypatc
         'RUNNER_NAME': 'pi5-01-mcp-control-plane',
     }.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(deploy, 'LOCAL_CONFIGURED', False)
-    monkeypatch.setattr(deploy, 'profile', profile)
-    host.memoryd_rollout_begin(request)
-    live = {}
+
+    live = {'Config': {'Image': host.MEMORYD_IMAGE}, 'State': {'Health': {'Status': 'healthy'}},
+            'Mounts': [{'Destination': '/data', 'Name': host.MEMORYD_VOLUME}]}
     calls = []
     locked = False
+    kamal_locked = False
+    reboots = []
+    volumes = {}
+    helpers = {}
+    helper_root = tmp_path / 'helper'
+    helper_root.mkdir()
+    drift = False
+    active = rollout_state['state'] / 'memoryd-adapter-rollouts' / 'active.json'
 
     @contextmanager
-    def lock(selected):
+    def lock(selected=None):
         nonlocal locked
-        assert selected == rollout_id
+        assert not locked
+        if selected is not None:
+            assert selected == rollout_id and kamal_locked and active.exists()
         locked = True
         try:
             yield
@@ -513,82 +550,190 @@ def test_protected_backend_caller_finishes_under_fence(rollout_state, monkeypatc
             locked = False
 
     def docker(argv):
-        if argv[1] == 'volume':
-            return json.dumps([{'Name': argv[-1], 'Driver': 'local', 'Scope': 'local',
+        assert locked
+        action = argv[1]
+        if action == 'inspect':
+            if argv[-1] == 'mcp-control-plane-memoryd-mcp':
+                return b'[{"Config":{"Env":["CODEX_MEMORYD_MCP_BIND=127.0.0.1:8090"]}}]'
+            return json.dumps([live]).encode()
+        if action == 'volume':
+            operation = argv[2]
+            volume = argv[-1]
+            if operation == 'ls':
+                return '\n'.join(volumes).encode()
+            if operation == 'create':
+                assert active.exists() and volume not in volumes
+                volumes[volume] = tmp_path / volume
+                volumes[volume].mkdir()
+                return volume.encode()
+            assert operation == 'inspect' and volume in volumes
+            return json.dumps([{'Name': volume, 'Driver': 'local', 'Scope': 'local',
                                 'Labels': {'mcp-control-plane.memoryd-rollout': rollout_id}}]).encode()
-        if argv[1] == 'ps':
+        if action == 'ps':
             return b''
-        if argv[1] == 'run':
-            assert '--read-only' in argv and 'none' in argv
-            return ('a' * 64 + '  /data/memory.db\n').encode()
-        return json.dumps([live]).encode()
+        if action in ('run', 'create'):
+            mount = next(item for item in argv if item.startswith('type=volume,source='))
+            volume = mount.split(',')[1].split('=')[1]
+            if action == 'run':
+                assert '--read-only' in argv and 'none' in argv
+                return (host.file_sha256(volumes[volume] / 'memory.db') + '  /data/memory.db\n').encode()
+            helper = 'a' * 64
+            assert not helpers and '--network=none' in argv
+            helpers[helper] = volumes[volume]
+            return helper.encode()
+        if action == 'start':
+            assert argv[-1] in helpers
+            return b''
+        assert action == 'rm'
+        helpers.pop(argv[-1])
+        return b''
+
+    def capture(path, *, include_source_digest):
+        assert include_source_digest and active.exists() and kamal_locked
+        assert host.private(rollout_state['current'])
+        path.mkdir()
+        backup = path / 'backup.db'
+        snapshot = path / 'source.db'
+        with snapshot.open('wb') as stream:
+            snapshot_source(None, stream)
+        created = json.loads(native(prior_binary, snapshot, 'backup', 'create', '--dest', backup))
+        return {'status': 'captured', 'adapter_sha256': adapter_sha256,
+                'backup_sha256': created['manifest']['sha256'][7:],
+                'backup_manifest_sha256': host.file_sha256(path / 'backup.db.manifest.json'),
+                'backup_size_bytes': created['manifest']['size_bytes'], 'source_sha256': host.file_sha256(snapshot)}
+
+    def snapshot_source(_image, stream):
+        result = subprocess.run([sys.executable, '-c', host.MEMORYD_READONLY_SNAPSHOT_CODE,
+                                 str(source), str(host.MEMORYD_CAPTURE_MAX_BYTES)],
+                                check=True, capture_output=True, timeout=30)
+        stream.write(result.stdout + (b'changed' if drift else b''))
+        stream.seek(0)
+
+    def restore_exec(helper, *argv):
+        if argv[0] in ('/usr/bin/sync', '/bin/mkdir'):
+            return b''
+        assert argv[0] == '/usr/local/bin/codex-memoryd'
+        mapped = [str(helper_root / Path(arg).name) if arg.startswith('/tmp/restore/')
+                  else str(helpers[helper] / 'memory.db') if arg=='/data/memory.db' else arg
+                  for arg in argv[4:]]
+        raw = native(prior_binary, helper_root / 'unused.db', *mapped)
+        if mapped[1] == 'restore-apply':
+            report = json.loads(raw)
+            assert report['target_path'] == str(helpers[helper] / 'memory.db')
+            report['target_path'] = '/data/memory.db'
+            return json.dumps(report).encode()
+        return raw
 
     def reboot(config, selected, docker_config, *, accessory):
-        assert locked and selected == rollout_id and accessory == 'memoryd'
+        assert locked and kamal_locked and active.exists() and selected == rollout_id and accessory == 'memoryd'
         backend = json.loads(config.read_text())['accessories']['memoryd']
-        live.update(Config={'Image': backend['image']}, State={'Health': {'Status': 'healthy'}},
-                    Mounts=[{'Destination': '/data', 'Name': backend['volumes'][0].split(':')[0]}])
+        volume = backend['volumes'][0].split(':')[0]
+        database = volumes[volume] / 'memory.db'
+        binary = prior_binary if backend['image'] == host.MEMORYD_IMAGE else candidate_binary
+        status = json.loads(native(binary, database, 'status'))
+        assert status['storage_schema_version'] == (13 if binary == prior_binary else 16)
+        assert b'synthetic fence fixture' in native(binary, database, 'search', *scope,
+                                                       '--query', 'synthetic fence fixture')
+        if binary == candidate_binary:
+            native(binary, database, 'conclude', *scope, '--content', 'candidateexclusive')
+        else:
+            assert b'candidateexclusive' not in native(binary, database, 'search', *scope,
+                                                       '--query', 'candidateexclusive')
+        reboots.append(volume)
+        live.update(Config={'Image': backend['image']}, Mounts=[{'Destination': '/data', 'Name': volume}])
 
     def remote(action, data=None):
         assert locked
         calls.append(action)
-        if action == 'memoryd-rollout-backend-prepare':
-            return host.memoryd_rollout_backend(data)
-        if action == 'memoryd-rollout-backend-verify':
-            return host.memoryd_rollout_backend(data, verify=True)
-        if action == 'memoryd-rollout-finish':
-            return host.memoryd_rollout_finish(data)
-        if action == 'memoryd-rollout-release-check':
-            return host.memoryd_rollout_release_check(data)
-        if action == 'memoryd-rollout-backend-baseline':
-            return baseline
-        if action == 'anonymous-docker-config':
-            return {'path': '/fixture/docker'}
-        assert action == 'wait'
+        handlers = {
+            'current': lambda: json.loads(rollout_state['current'].read_text()),
+            'memoryd-health': host.memoryd_health,
+            'memoryd-rollout-backend-begin': lambda: host.memoryd_rollout_begin(data, backend=True),
+            'memoryd-rollout-backend-restore': lambda: host.memoryd_rollout_backend_restore(data),
+            'memoryd-rollout-backend-prepare': lambda: host.memoryd_rollout_backend(data),
+            'memoryd-rollout-backend-verify': lambda: host.memoryd_rollout_backend(data, verify=True),
+            'memoryd-rollout-finish': lambda: host.memoryd_rollout_finish(data),
+            'memoryd-rollout-release-check': lambda: host.memoryd_rollout_release_check(data),
+            'memoryd-rollout-backend-baseline': lambda: host.memoryd_rollout_backend_baseline(data),
+            'anonymous-docker-config': lambda: {'path': str(host.ensure_anonymous_docker_config())},
+            'wait': lambda: {'status': 'healthy'},
+        }
+        return handlers[action]()
 
+    monkeypatch.setattr(host, 'PUBLIC_DOCKER_CONFIG', rollout_state['store'] / 'anonymous-docker-config')
     monkeypatch.setattr(host, 'run', docker)
+    monkeypatch.setattr(host, 'capture_memoryd', capture)
+    monkeypatch.setattr(host, '_memoryd_capture_readonly_snapshot', snapshot_source)
+    monkeypatch.setattr(host, '_memoryd_restore_exec', restore_exec)
+    monkeypatch.setattr(host, '_memoryd_restore_pipe',
+                        lambda _helper, source, dest: shutil.copyfile(source, helper_root / Path(dest).name))
+    monkeypatch.setattr(host, '_memoryd_restore_target',
+                        lambda helper, *, present: (helpers[helper] / 'memory.db').exists() == present
+                        or pytest.fail('unexpected target'))
     monkeypatch.setattr(host, '_memoryd_rollout_live_adapter', lambda: {
-        'adapter_sha256': 'b' * 64, 'image': rollout_state['image'],
+        'adapter_sha256': adapter_sha256, 'image': rollout_state['image'],
         'state': 'running', 'health': 'healthy'})
-    monkeypatch.setattr(host, '_memoryd_rollout_executor_accept', lambda: {'status': 'PASS'})
+    def executor_accept():
+        if phase=='rollback' and len(reboots)==1:
+            raise ValueError('fixture Executor read acceptance failed')
+        return {'status': 'PASS'}
+
+    monkeypatch.setattr(host, '_memoryd_rollout_executor_accept', executor_accept)
     monkeypatch.setattr(host, 'memoryd_health', lambda: {
-        'status': 'PASS', 'adapter_sha256': 'b' * 64, 'adapter_image': rollout_state['image'],
+        'status': 'PASS', 'adapter_sha256': adapter_sha256, 'adapter_image': rollout_state['image'],
         'memoryd_image': live['Config']['Image'], 'persistent_volume': live['Mounts'][0]['Name']})
+    monkeypatch.setattr(deploy, 'LOCAL_CONFIGURED', False)
+    monkeypatch.setattr(deploy, 'profile', profile)
+    monkeypatch.setattr(deploy, 'lock', lock)
     monkeypatch.setattr(deploy, 'memoryd_rollout_recovery_lock', lock)
     monkeypatch.setattr(deploy, 'kamal_rollout_reboot', reboot)
     monkeypatch.setattr(deploy, 'remote', remote)
 
-    def release_lock(config, operation, selected, docker_config):
-        assert locked and operation == 'release' and selected == rollout_id
-        assert calls[-1] == 'memoryd-rollout-release-check'
+    def kamal_lock(config, operation, selected, docker_config):
+        nonlocal kamal_locked
+        assert locked and selected == rollout_id
+        if operation == 'release':
+            assert calls[-1] == 'memoryd-rollout-release-check' and not active.exists()
+        else:
+            assert operation == 'acquire' and not active.exists()
+        kamal_locked = operation == 'acquire'
 
-    monkeypatch.setattr(deploy, 'kamal_rollout_lock', release_lock)
+    monkeypatch.setattr(deploy, 'kamal_rollout_lock', kamal_lock)
     args = SimpleNamespace(local=False, approve_memoryd_backend=True, rollout_id=rollout_id,
-                           memoryd_release_digest=release, memoryd_backend_phase='candidate',
-                           memoryd_backup_sha256='a' * 64,
-                           memoryd_adapter_sha256=rollout_state['digest'])
+                           memoryd_release_digest=release, memoryd_backend_phase='prepare',
+                           memoryd_backup_sha256=None, memoryd_adapter_sha256=adapter_sha256)
     with monkeypatch.context() as untrusted:
         untrusted.setenv('GITHUB_TRIGGERING_ACTOR', 'someone-else')
         with pytest.raises(ValueError, match='approved private dispatch'):
             deploy.protected_memoryd_backend_switch(args)
     assert not calls
+    prepared = deploy.protected_memoryd_backend_switch(args)
+    assert prepared['status'] == 'prepared' and kamal_locked and active.exists()
+    assert len(volumes) == 2 and not reboots
+    assert set(map(lambda v: host.file_sha256(v / 'memory.db'), volumes.values())) == {prepared['backup_sha256']}
+
+    args.memoryd_backend_phase = 'candidate'
     args.memoryd_backup_sha256 = 'c' * 64
-    with pytest.raises(ValueError, match='reviewed backup'):
+    with pytest.raises(ValueError, match='verified preparation'):
         deploy.protected_memoryd_backend_switch(args)
-    assert not live
-    args.memoryd_backup_sha256 = 'a' * 64
+    args.memoryd_backup_sha256 = prepared['backup_sha256']
+    drift = True
+    with pytest.raises(ValueError, match='source changed'):
+        deploy.protected_memoryd_backend_switch(args)
+    assert not reboots
+    drift = False
     if phase == 'rollback':
-        with monkeypatch.context() as changed:
-            changed.setattr(host, '_verify_registered_memoryd_app', lambda: {'id': 'changed'})
-            with pytest.raises(ValueError, match='read app identity'):
-                deploy.protected_memoryd_backend_switch(args)
-        assert (rollout_state['state'] / 'memoryd-adapter-rollouts' / 'active.json').exists()
+        with pytest.raises(ValueError, match='Executor read acceptance failed'):
+            deploy.protected_memoryd_backend_switch(args)
+        assert active.exists() and kamal_locked
         args.memoryd_backend_phase = 'rollback'
         args.memoryd_release_digest = 'sha256:' + 'e' * 64
-        with pytest.raises(ValueError, match='rollback pins differ'):
+        with pytest.raises(ValueError, match='verified preparation'):
             deploy.protected_memoryd_backend_switch(args)
         args.memoryd_release_digest = release
     result = deploy.protected_memoryd_backend_switch(args)
     assert result['status'] == ('complete' if phase == 'candidate' else 'aborted')
     assert result['identity_preserved'] is True
-    assert not (rollout_state['state'] / 'memoryd-adapter-rollouts' / 'active.json').exists()
+    assert len(reboots) == (1 if phase=='candidate' else 2)
+    assert not active.exists() and not kamal_locked and not helpers
+    assert host.file_sha256(source) == original_sha256
