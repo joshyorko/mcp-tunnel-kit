@@ -82,11 +82,16 @@ def _private_memoryd_writer_dispatch(env):
 JOB_ROUTE_OPERATIONS = ('job-app-route-deploy', 'job-app-route-recover', 'job-app-loopback-check')
 
 
-def private_job_route_dispatch(env):
+def job_route_dispatch(env):
+    workflows = {
+        'joshyorko/mcp-tunnel-kit': 'deploy-control-plane.yml',
+        'joshyorko/mcp-tunnel-kit-deploy': 'job-app-route.yml',
+    }
+    repository = env.get('GITHUB_REPOSITORY')
+    workflow = workflows.get(repository)
     return (
-        env.get('GITHUB_REPOSITORY') == 'joshyorko/mcp-tunnel-kit-deploy'
-        and env.get('GITHUB_WORKFLOW_REF') ==
-        'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/job-app-route.yml@refs/heads/main'
+        workflow is not None
+        and env.get('GITHUB_WORKFLOW_REF') == f'{repository}/.github/workflows/{workflow}@refs/heads/main'
         and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'joshyorko'
     )
 
@@ -103,7 +108,7 @@ def trusted_context(env, local=False, operation=None):
             and operation in ('executor-preflight', 'executor-redeploy-pinned')
         )
         private_writer = operation == 'memoryd-upgrade' and _private_memoryd_writer_dispatch(env)
-        private_route = operation in JOB_ROUTE_OPERATIONS and private_job_route_dispatch(env)
+        private_route = operation in JOB_ROUTE_OPERATIONS and job_route_dispatch(env)
         if not local and (
             LOCAL_CONFIGURED
             or (repository != 'joshyorko/mcp-tunnel-kit' and not (private_recovery or private_writer or private_route))
@@ -2063,8 +2068,8 @@ def execute(args):
                 return recover_memoryd_rollout(args.operation,rollout_id,directory)
     with lock(), tempfile.TemporaryDirectory(prefix='mcp-kamal-') as directory:
         if args.operation in JOB_ROUTE_OPERATIONS:
-            if args.local or not private_job_route_dispatch(os.environ):
-                raise ValueError('Job routes require the exact private workflow')
+            if args.local or not job_route_dispatch(os.environ):
+                raise ValueError('Job routes require an approved owner dispatch')
             if json.loads((ROOT/'config/deploy-images.json').read_text())['images']['executor'] != PINNED_WORKING_EXECUTOR:
                 raise ValueError('Job routes require the checked-in beta.12 pin')
             recovery = args.operation.endswith('-recover')
