@@ -1072,7 +1072,7 @@ def memoryd_rollout_begin(data):
             or before.get('authority')!='kamal' or before.get('tunnel_count')!=1
             or data['adapter_sha256']==pin.get('adapter_sha256')):
         raise ValueError('MemoryD rollout baseline is invalid')
-    _verify_registered_memoryd_app()
+    read_app = _verify_registered_memoryd_app()
     if not _memoryd_rollout_workers_clear():
         raise ValueError('MemoryD rollout workers are active')
     _memoryd_rollout_exclusion(data['rollout_id'])
@@ -1093,6 +1093,7 @@ def memoryd_rollout_begin(data):
             'old_pin_sha256':hashlib.sha256(pin_raw).hexdigest(),
             'current_sha256':hashlib.sha256(current_raw).hexdigest(),'before':before,
             'container_identities':_memoryd_rollout_container_identities(),
+            'read_app':read_app,
             'old_modes':{'store':0o700,'bootstrap':0o700,'current':0o600,'pin':0o600}}
     _memoryd_publish_once(intent_path,(json.dumps(intent,sort_keys=True)+'\n').encode())
     _memoryd_publish_once(active,(json.dumps({'rollout_id':data['rollout_id']})+'\n').encode())
@@ -1235,6 +1236,12 @@ return {paths:list.items.map(item=>item.path),ok:value.isError!==true && data.ok
     return {'status':'PASS','tool_count':3,'recall_max_tokens':64,'recall_mode':'debugging'}
 
 
+def _memoryd_rollout_verify_read_app(intent):
+    expected=intent.get('read_app')
+    if not expected or _verify_registered_memoryd_app()!=expected:
+        raise ValueError('MemoryD rollout read app identity changed or was not recorded')
+
+
 def memoryd_rollout_accept(data):
     """Run the existing checks without making fenced receipt files writable."""
     path,intent,old=_memoryd_rollout_intent(data)
@@ -1251,7 +1258,7 @@ def memoryd_rollout_accept(data):
         return original_private(path)
     globals()['private']=fenced_private
     try:
-        health=memoryd_health();after=snapshot();_verify_registered_memoryd_app()
+        health=memoryd_health();after=snapshot();_memoryd_rollout_verify_read_app(intent)
         probe=smoke();semantic=_memoryd_rollout_executor_accept()
     finally:globals()['private']=original_private
     before=intent['before']
@@ -1300,6 +1307,7 @@ def memoryd_rollout_finish(data):
     new_pin=(json.dumps({**_memoryd_json(old),'adapter_sha256':intent['new_adapter_sha256']})+'\n').encode()
     if _memoryd_read_owned(STATE/'bootstrap/memoryd-adapter-image.json',mode=0o400)!=new_pin:
         raise ValueError('MemoryD rollout pin changed after acceptance')
+    _memoryd_rollout_verify_read_app(intent)
     _memoryd_rollout_unfence(data,path,intent,'complete')
     return {'status':'complete','rollout_id':data['rollout_id'],
             'adapter_sha256':intent['new_adapter_sha256'],'identity_preserved':True}
@@ -1323,7 +1331,7 @@ def memoryd_rollout_abort(data):
         return original_private(path)
     globals()['private']=fenced_private
     try:
-        health=memoryd_health();after=snapshot();_verify_registered_memoryd_app();probe=smoke()
+        health=memoryd_health();after=snapshot();_memoryd_rollout_verify_read_app(intent);probe=smoke()
     finally:globals()['private']=original_private
     before=intent['before']
     if (health.get('status')!='PASS' or health.get('adapter_sha256')!=intent['old_adapter_sha256']

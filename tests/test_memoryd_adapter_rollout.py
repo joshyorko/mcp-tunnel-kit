@@ -367,3 +367,11 @@ def test_recovery_never_reboots_when_the_new_container_is_missing(tmp_path, monk
     with pytest.raises(ValueError, match='container absent'):
         deploy.recover_memoryd_rollout('memoryd-rollout-complete', 'd' * 32, tmp_path)
     assert calls == ['memoryd-rollout-reconcile', 'memoryd-rollout-wait']
+def test_changed_read_app_blocks_fence_release_after_acceptance(rollout_state, monkeypatch):
+    selected(rollout_state, monkeypatch)
+    request = {'rollout_id': 'd' * 32}
+    host.memoryd_rollout_accept(request)
+    monkeypatch.setattr(host, '_verify_registered_memoryd_app', lambda: {'id': 'changed'})
+    with pytest.raises(ValueError, match='read app identity'):
+        host.memoryd_rollout_finish(request)
+    assert (rollout_state['state'] / 'memoryd-adapter-rollouts' / 'active.json').exists()
