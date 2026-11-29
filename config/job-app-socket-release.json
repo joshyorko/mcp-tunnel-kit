@@ -8,5 +8,13 @@
     "workflow_run_id": 46263907962,
     "workflow_run_attempt": 1
   },
-  "easy_apply": null
+  "easy_apply": {
+    "source_repository": "joshyorko/linkedin-easy-apply",
+    "source_revision": "5a4eaa63b147277407f93caaa12ad54dbdff5136",
+    "platform": "linux/arm64",
+    "image": "ghcr.io/joshyorko/linkedin-easy-apply@sha256:b65ffbe5245c3cb2e7863d0c7fd43fe1c889c1042bdd97022ebdf762cbf37f71",
+    "image_config_digest": "sha256:33a0edde3de8ecdf5764d8077e398fe8f8e2bdbf01d558e44e065e4099337f68",
+    "publication": "local",
+    "anonymous_registry_readback": "verified"
+  }
 }
