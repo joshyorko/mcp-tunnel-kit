@@ -49,6 +49,28 @@ def _path(value):
     return value
 
 
+SOCKET_BRIDGE_NAME = "mcp-control-plane-job-socket-bridge"
+
+
+def socket_bridge_command(executor_id, image_id, source, identity, *, uid, gid):
+    """Join only the pinned Executor container's namespace without publishing ports."""
+    if (not re.fullmatch(r"[0-9a-f]{64}", executor_id)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id)
+            or type(uid) is not int or not 0 < uid < 2**32 - 1
+            or type(gid) is not int or not 0 < gid < 2**32 - 1):
+        raise ValueError("Invalid isolated bridge runtime identity")
+    return [
+        "docker", "run", "--detach", "--pull", "never", "--name", SOCKET_BRIDGE_NAME,
+        "--network", f"container:{executor_id}", "--read-only", "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges", "--user", f"{uid}:{gid}",
+        "--pids-limit", "64", "--memory", "256m",
+        "--mount", f"type=bind,src={_path(source)},dst=/opt/job-peer,readonly",
+        "--mount", f"type=bind,src={_path(identity)},dst=/run/job-peer,readonly",
+        "--entrypoint", "/usr/local/bin/python3", image_id,
+        "-B", "/opt/job-peer/job_app_ssh_bridge.py",
+    ]
+
+
 def plan(value, *, gateway, subnet):
     if (not isinstance(value, dict) or set(value) != {"version", "pi_tailnet_ip", "apps"}
             or type(value["version"]) is not int or value["version"] != 1

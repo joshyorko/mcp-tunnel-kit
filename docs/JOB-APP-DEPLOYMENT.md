@@ -188,3 +188,28 @@ in the VM's existing owner-private job-app store. It never opens these
 files or reads an Executor account binding. Tracker requires a production
 issuer that can provide the Rails read and write scopes. The check does
 not activate the routes or establish that a present credential is valid.
+
+### Fixed Unix peer transport
+
+The socket peer replaces the VM-to-Pi bearer bridge. Executor reaches only
+its own container loopback. A sidecar shares that namespace and mounts only
+the reviewed source and dedicated SSH configuration read-only. It connects to
+the host-key-pinned Pi peer over the private route. The Pi forced command
+accepts only the two static app names and dispatches only to their own Unix
+sockets. The app authenticates the real nonroot UID with SO_PEERCRED.
+
+The installation requires a dedicated Pi socket relay account with no sudo,
+no shell command or forwarding access over SSH, and one VM-only pinned key.
+The existing lifecycle account remains separate. Keep job TCP Serve ports
+off. Mount each socket directory only into its owner app and connect through
+the dedicated relay. Executor's existing admin authentication and approval
+policies remain in force. Easy Apply retains its current authentication on
+the Pi-local shared loopback hop. No key from either app goes to the VM.
+
+Before changing a live route, require exact released app digests, both
+approved socket launch contracts, and a protected install receipt. Verify
+that peers without the dedicated key and local UIDs outside the relay
+cannot connect, and that a sibling container cannot reach the loopback
+listeners. Stop only the named sidecar during route rollback and restore
+the prior Executor configuration and app source deployments. Do not invoke
+application tools during rollout verification.
