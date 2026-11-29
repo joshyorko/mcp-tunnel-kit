@@ -346,3 +346,17 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(client, '_timeout', ClientTimeout(total=0.01)):
             response = await self.call(headers={'Authorization': 'Bearer ' + INBOUND})
         self.assertEqual(response.status, 502)
+
+
+def test_executor_loopback_rejects_shared_addresses_and_catalog_drift():
+    from job_app_executor import loopback_catalog
+
+    args = {"endpoint": "http://100.90.0.1:18092/mcp", "inbound_token": None,
+            "upstream_token": UPSTREAM, "read_tools": loopback_catalog("easy_apply"),
+            "subnet": "127.0.0.1/32", "gateway": "127.0.0.1", "port": 8092,
+            "executor_loopback": True}
+    assert len(bridge.create_app(**args).router.routes()) == 1
+    for invalid in ({"gateway": "172.30.86.1"}, {"port": 8080},
+                    {"inbound_token": INBOUND}, {"read_tools": ("public_search_status",)}):
+        with unittest.TestCase().assertRaises(ValueError):
+            bridge.create_app(**{**args, **invalid})

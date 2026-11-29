@@ -573,3 +573,19 @@ def test_stage_connections_is_opt_in_and_keeps_links_and_bindings_private(monkey
     assert "acc_" not in json.dumps(result)
     assert registration.validate_bindings(read()["bindings"], "172.30.86.1") is None
     assert len(rows) == 2
+
+
+def test_loopback_sources_have_no_accounts_and_fixed_catalogs():
+    from job_app_executor import loopback_app_source, loopback_catalog
+
+    assert len(loopback_catalog("tracker")) == 7
+    easy = set(loopback_catalog("easy_apply"))
+    assert len(easy) == 36
+    assert {"batch_apply_by_run_id", "public_search_status", "canvas_create"} <= easy
+    for app, port in (("tracker", 8091), ("easy_apply", 8092)):
+        source = loopback_app_source(app)
+        assert f"http://127.0.0.1:{port}/mcp" in source
+        assert "accounts: {}" in source
+        assert "defineProvider" not in source
+        assert "Authorization" not in source
+    assert "reads.has(name) ? never() : always()" in loopback_app_source("easy_apply")

@@ -168,3 +168,18 @@ bindings are required and remain outside the source artifact.
 Recover with the same reviewed public commit and the exact original
 workflow run ID and attempt. Recovery uses only the recorded route,
 origin and bridge ownership and does not call the workload lifecycle.
+
+### Executor loopback candidate
+
+The opt-in loopback renderer and bridge keep both MCP ports inside Executor's
+container network namespace. Start the bridge only in that namespace. Do not
+publish either port or bind it to the VM gateway. Verify access from Executor
+and denial from a separate peer on both address families before migration.
+The existing route workflow still uses the account-backed contract.
+
+The loopback source uses no Executor app accounts. Easy Apply's catalog is
+pinned to the full deployed Actions tool set and retains Executor approval
+for consequential operations. Tracker's current private endpoint serves
+seven reads. Its full native catalog requires a backend identity authorized
+for the Rails write scopes. Both bridges still require their existing
+backend authentication and the live VM-only Pi admission check.

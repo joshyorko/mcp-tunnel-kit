@@ -51,6 +51,30 @@ APP_CONTRACTS = {
 }
 
 
+# Exact tool names from the deployed Actions runtime, including native canvas
+# tools. Keep the allowlist fixed instead of forwarding future additions.
+EASY_APPLY_FULL_CATALOG = (
+    "apply_to_job_by_url", "apply_to_single_job", "batch_apply_by_run_id",
+    "cancel_run", "canvas_apply", "canvas_create", "canvas_get",
+    "canvas_inspect", "canvas_open", "canvas_preview", "canvas_release",
+    "check_run_status", "check_which_jobs_ready", "download_generated_answers",
+    "download_job_results", "enrich_and_generate_answers", "enrich_user_profile",
+    "export_fit_analysis", "export_recorded_public_listings",
+    "generate_answers_for_run", "get_action_run_logs", "get_action_run_logs_latest",
+    "get_job_fit_analysis", "get_profile_history_list", "list_available_actions",
+    "list_runs", "parallel_search_linkedin_easy_apply",
+    "parse_resume_and_save_profile", "public_search_results",
+    "public_search_status", "reenrich_jobs", "search_linkedin_easy_apply",
+    "set_browser_context", "start_public_search", "update_job_fit_status",
+    "update_profile_skills",
+)
+
+
+def loopback_catalog(app: str) -> tuple[str, ...]:
+    spec = contract(app)
+    return EASY_APPLY_FULL_CATALOG if app == "easy_apply" else spec["readonly_tools"]
+
+
 def contract(app: str) -> dict:
     try:
         return APP_CONTRACTS[app]
@@ -88,6 +112,35 @@ def validate_app_endpoint(app: str, endpoint: str, gateway: str) -> str:
     ):
         raise ValueError("Endpoint must use the exact RFC1918 VM gateway and app port")
     return endpoint
+
+
+def loopback_endpoint(app: str) -> str:
+    """The only approved tokenless bridge destination for this app."""
+    return f"http://127.0.0.1:{contract(app)['port']}/mcp"
+
+
+def loopback_app_source(app: str) -> str:
+    """Use Executor's native account-free MCP router for the fixed local bridge."""
+    from compose_control import codex_app_source
+
+    source = codex_app_source(loopback_endpoint(app))
+    if app == "tracker":
+        return source
+    # Reuse the same approval wrapper as Devsy for actions that can mutate state.
+    reads = json.dumps(list(contract(app)["readonly_tools"]))
+    return f"""import {{ defineApp, withApprovals }} from "apps"
+import {{ mcpRouter }} from "apps/mcp"
+import {{ always, never }} from "apps/operations/approval"
+
+const reads = new Set({reads})
+export default defineApp({{ accounts: {{}} }}, async ({{ signal, cache }}) => ({{
+  tools: withApprovals(await mcpRouter({{
+    url: {json.dumps(loopback_endpoint(app))},
+    cache,
+    signal,
+  }}), (tool, name) => reads.has(name) ? never() : always()),
+}}))
+"""
 
 
 def app_source(app: str, endpoint: str, gateway: str) -> str:
