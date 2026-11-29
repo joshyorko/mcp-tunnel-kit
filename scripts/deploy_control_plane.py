@@ -2038,14 +2038,18 @@ def job_app_socket_workflow(operation, attempt, directory):
     smoke(None)
     names = ('job_app_ssh_bridge.py','job_app_unix_forward.py','job_app_executor.py')
     ready('begin',source={name:(ROOT/'scripts'/name).read_text() for name in names})
+    phase = 'executor-reboot'
     try:
         reboot(proposed)
+        phase = 'socket-bridge-start'
         ready('start')
+        phase = 'executor-source-discovery'
         ready('verify')
+        phase = 'executor-discovery-commit'
         result = ready('commit')
         return {'status':'accepted','catalogs':result['catalogs']}
     except Exception:
-        return recover()
+        return {**recover(),'reason':phase}
 
 
 def execute(args):
