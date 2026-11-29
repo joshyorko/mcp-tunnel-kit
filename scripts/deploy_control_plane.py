@@ -377,20 +377,50 @@ def kamal_rollout_complete_backend(config, rollout_id, docker_config, *, phase, 
 def protected_memoryd_backend_switch(args):
     from kamal_model import render_memoryd_cutover
 
+    phase=args.memoryd_backend_phase
     if (args.local or LOCAL_CONFIGURED or not _private_memoryd_dispatch(
             os.environ, 'memoryd-backend-migration.yml') or not args.approve_memoryd_backend
             or not re.fullmatch(r'[a-f0-9]{32}', args.rollout_id or '')
             or not re.fullmatch(r'sha256:[a-f0-9]{64}', args.memoryd_release_digest or '')
-            or not re.fullmatch(r'[a-f0-9]{64}', args.memoryd_backup_sha256 or '')
-            or args.memoryd_backend_phase not in ('candidate','rollback')
+            or phase not in ('prepare','candidate','rollback')
+            or (bool(args.memoryd_backup_sha256) if phase=='prepare'
+                else not re.fullmatch(r'[a-f0-9]{64}', args.memoryd_backup_sha256 or ''))
             or not re.fullmatch(r'[a-f0-9]{64}', args.memoryd_adapter_sha256 or '')):
         raise ValueError('MemoryD backend switch requires the approved private dispatch and exact pins')
+    release_image='ghcr.io/joshyorko/codex-memoryd@'+args.memoryd_release_digest
+    data={'rollout_id':args.rollout_id}
+    controller_sha=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    if phase=='prepare':
+        with lock(), tempfile.TemporaryDirectory(prefix='mcp-memoryd-prepare-') as directory:
+            current=remote('current')
+            health=remote('memoryd-health')
+            if health.get('status')!='PASS' or health.get('adapter_sha256')!=args.memoryd_adapter_sha256:
+                raise ValueError('MemoryD prepare requires the reviewed live adapter pin')
+            prior={'status':'captured','backend_image':health['memoryd_image'],
+                   'adapter_image':health['adapter_image'],'adapter_sha256':args.memoryd_adapter_sha256}
+            _,rollback=render_memoryd_cutover(
+                profile(),current['manifest'],prior=prior,release_image=release_image,
+                adapter_sha256=args.memoryd_adapter_sha256,migration_id=args.rollout_id)
+            config=Path(directory)/'memoryd.json'
+            config.write_text(rollback)
+            config.chmod(0o600)
+            docker_config=remote('anonymous-docker-config')['path']
+            kamal_rollout_lock(config,'acquire',args.rollout_id,docker_config)
+            fenced=remote('memoryd-rollout-backend-begin',{
+                **data,'adapter_sha256':args.memoryd_adapter_sha256,
+                'controller_sha':controller_sha,'release_image':release_image})
+            if fenced.get('status')!='fenced':
+                raise ValueError('MemoryD backend fence was not verified')
+            result=remote('memoryd-rollout-backend-restore',data)
+            if (result.get('status')!='prepared' or result.get('rollout_id')!=args.rollout_id
+                    or result.get('identity_preserved') is not True):
+                raise ValueError('MemoryD backend preparation was not verified')
+            return result
     with memoryd_rollout_recovery_lock(args.rollout_id), tempfile.TemporaryDirectory(prefix='mcp-memoryd-backend-') as directory:
-        data={'rollout_id':args.rollout_id}
         baseline=remote('memoryd-rollout-backend-baseline',data)
-        if baseline['candidate_adapter_sha256']!=args.memoryd_adapter_sha256:
-            raise ValueError('MemoryD adapter pin differs from the fenced rollout')
-        release_image='ghcr.io/joshyorko/codex-memoryd@'+args.memoryd_release_digest
+        if (baseline['candidate_adapter_sha256']!=args.memoryd_adapter_sha256
+                or baseline['controller_sha']!=controller_sha):
+            raise ValueError('MemoryD adapter or controller pin differs from the fenced rollout')
         candidate,rollback=render_memoryd_cutover(
             profile(),baseline['manifest'],prior=baseline['prior'],
             release_image=release_image,
@@ -398,9 +428,8 @@ def protected_memoryd_backend_switch(args):
         config=Path(directory)/'memoryd.json'
         config.write_text(candidate if args.memoryd_backend_phase=='candidate' else rollback)
         config.chmod(0o600)
-        docker_config=remote('anonymous-docker-config')['path']
         return kamal_rollout_complete_backend(
-            config,args.rollout_id,docker_config,phase=args.memoryd_backend_phase,
+            config,args.rollout_id,baseline['docker_config'],phase=phase,
             backup_sha256=args.memoryd_backup_sha256,release_image=release_image)
 
 
@@ -2442,7 +2471,7 @@ def main():
     p.add_argument('--memoryd-release-digest')
     p.add_argument('--memoryd-adapter-sha256')
     p.add_argument('--memoryd-backup-sha256')
-    p.add_argument('--memoryd-backend-phase',choices=('candidate','rollback'))
+    p.add_argument('--memoryd-backend-phase',choices=('prepare','candidate','rollback'))
     p.add_argument('--rollout-id')
     p.add_argument('--confirm-import-quiescent',action='store_true')
     p.add_argument('--approve-legacy-abandon',action='store_true')

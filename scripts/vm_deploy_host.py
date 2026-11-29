@@ -113,29 +113,32 @@ def run(args, timeout=180, env=None):
     return r.stdout
 
 
-def ensure_anonymous_docker_config():
-    """Create/validate an empty private config, isolated from ~/.docker."""
-    STORE.mkdir(mode=0o700, parents=True, exist_ok=True)
+def ensure_anonymous_docker_config(*, fenced=False):
+    """Create or validate an empty private config, isolated from ~/.docker."""
+    if not fenced:
+        STORE.mkdir(mode=0o700, parents=True, exist_ok=True)
     store_stat = STORE.lstat()
     if (not STORE.is_dir() or STORE.is_symlink() or store_stat.st_uid != os.getuid()
-            or store_stat.st_mode & 0o777 != 0o700):
+            or store_stat.st_mode & 0o777 != (0o500 if fenced else 0o700)):
         raise ValueError('Deployment directory is not private')
-    PUBLIC_DOCKER_CONFIG.mkdir(mode=0o700, exist_ok=True)
+    if not fenced:
+        PUBLIC_DOCKER_CONFIG.mkdir(mode=0o700, exist_ok=True)
     directory_stat = PUBLIC_DOCKER_CONFIG.lstat()
     if (not PUBLIC_DOCKER_CONFIG.is_dir() or PUBLIC_DOCKER_CONFIG.is_symlink()
             or directory_stat.st_uid != os.getuid() or directory_stat.st_mode & 0o777 != 0o700):
         raise ValueError('Anonymous Docker config directory is unsafe')
 
     config = PUBLIC_DOCKER_CONFIG / 'config.json'
-    try:
-        fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except FileExistsError:
-        fd = None
-    if fd is not None:
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(b'{}\n')
-            stream.flush()
-            os.fsync(stream.fileno())
+    if not fenced:
+        try:
+            fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            fd = None
+        if fd is not None:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(b'{}\n')
+                stream.flush()
+                os.fsync(stream.fileno())
     try:
         metadata = config.lstat()
         entries = {entry.name for entry in PUBLIC_DOCKER_CONFIG.iterdir()}
@@ -1039,20 +1042,23 @@ def _memoryd_rollout_recovery_lock(data):
     return fd
 
 
-def memoryd_rollout_begin(data):
-    """Record and fence a single reviewed adapter update under both locks.
+def _memoryd_backend_release_pin(image):
+    return (isinstance(image,str) and image!=MEMORYD_IMAGE
+            and re.fullmatch(r'ghcr\.io/joshyorko/codex-memoryd@sha256:[a-f0-9]{64}',image))
 
-    The caller must own the deploy flock and a separately held, uniquely
-    identified Kamal lock, and must have drained all controller hosts first.
-    A changed state is never automatically unfenced after an error.
-    """
-    expected={'rollout_id','adapter_sha256','size_bytes','controller_sha'}
+
+def memoryd_rollout_begin(data, *, backend=False):
+    """Fence one rollout under the VM flock and its uniquely owned Kamal lock."""
+    expected={'rollout_id','adapter_sha256','controller_sha'}
+    expected.add('release_image' if backend else 'size_bytes')
     if (not isinstance(data,dict) or set(data)!=expected
             or not re.fullmatch(r'[a-f0-9]{32}',str(data.get('rollout_id','')))
             or not re.fullmatch(r'[a-f0-9]{64}',str(data.get('adapter_sha256','')))
             or not re.fullmatch(r'[a-f0-9]{40}',str(data.get('controller_sha','')))
-            or type(data.get('size_bytes')) is not int or not 0<data['size_bytes']<=1024*1024):
-        raise ValueError('MemoryD adapter rollout request is invalid')
+            or (backend and not _memoryd_backend_release_pin(data['release_image']))
+            or (not backend and (type(data['size_bytes']) is not int
+                                or not 0<data['size_bytes']<=1024*1024))):
+        raise ValueError('MemoryD rollout request is invalid')
     _verify_private_directory(STATE)
     _verify_private_directory(STORE)
     bootstrap=STATE/'bootstrap'
@@ -1067,16 +1073,19 @@ def memoryd_rollout_begin(data):
     try:source_raw=_memoryd_read_owned(source,limit=1024*1024)
     except (OSError,ValueError):raise ValueError('MemoryD rollout artifact is invalid') from None
     meta=_memoryd_json(_memoryd_read_owned(artifact/'artifact.json'))
-    if (len(source_raw)!=data['size_bytes'] or hashlib.sha256(source_raw).hexdigest()!=data['adapter_sha256']
-            or meta!={key:data[key] for key in ('adapter_sha256','size_bytes','controller_sha')}):
+    if (hashlib.sha256(source_raw).hexdigest()!=data['adapter_sha256']
+            or (not backend and (len(source_raw)!=data['size_bytes']
+                or meta!={key:data[key] for key in ('adapter_sha256','size_bytes','controller_sha')}))):
         raise ValueError('MemoryD rollout artifact does not match its receipt')
     health=memoryd_health();before=snapshot()
     if (health.get('status')!='PASS' or health.get('adapter_sha256')!=pin.get('adapter_sha256')
             or health.get('adapter_image')!=pin.get('image')
             or current.get('authority')!='kamal' or current.get('identity')!=before.get('identity')
             or before.get('authority')!='kamal' or before.get('tunnel_count')!=1
-            or data['adapter_sha256']==pin.get('adapter_sha256')):
+            or (data['adapter_sha256']==pin.get('adapter_sha256'))!=backend):
         raise ValueError('MemoryD rollout baseline is invalid')
+    if backend:
+        _memoryd_rollout_require_readonly_source(health)
     read_app = _verify_registered_memoryd_app()
     if not _memoryd_rollout_workers_clear():
         raise ValueError('MemoryD rollout workers are active')
@@ -1100,6 +1109,8 @@ def memoryd_rollout_begin(data):
             'container_identities':_memoryd_rollout_container_identities(),
             'read_app':read_app,
             'old_modes':{'store':0o700,'bootstrap':0o700,'current':0o600,'pin':0o600}}
+    if backend:
+        intent['backend_release_image']=data['release_image']
     _memoryd_publish_once(intent_path,(json.dumps(intent,sort_keys=True)+'\n').encode())
     _memoryd_publish_once(active,(json.dumps({'rollout_id':data['rollout_id']})+'\n').encode())
     _memoryd_rollout_exclusion(data['rollout_id'])
@@ -1247,7 +1258,98 @@ def _memoryd_rollout_verify_read_app(intent):
         raise ValueError('MemoryD rollout read app identity changed or was not recorded')
 
 
-def _memoryd_rollout_verify_prepared_volume(volume, rollout_id, backup_sha256):
+def _memoryd_rollout_require_readonly_source(health):
+    if (health.get('memoryd_image')!=MEMORYD_IMAGE
+            or health.get('persistent_volume')!=MEMORYD_VOLUME):
+        raise ValueError('MemoryD preparation requires the original backend and volume')
+    bridge='mcp-control-plane-memoryd-mcp'
+    rows=json.loads(run(['docker','inspect',bridge]))
+    variables={item.partition('=')[0] for item in rows[0]['Config']['Env']} if len(rows)==1 else None
+    if variables is None or any(name.startswith('CODEX_MEMORYD_MCP_')
+                                and name!='CODEX_MEMORYD_MCP_BIND' for name in variables):
+        raise ValueError('MemoryD preparation requires the read-only bridge')
+
+
+def _memoryd_rollout_restore_volume(volume, rollout_id, capture, facts):
+    # Docker returns existing volumes from create, so require absence first.
+    names=run(['docker','volume','ls','--format','{{.Name}}']).decode().split()
+    if volume in names:
+        raise ValueError('MemoryD restore volume already exists; reconcile before retry')
+    if run(['docker','volume','create','--driver','local','--label',
+            'mcp-control-plane.memoryd-rollout='+rollout_id,volume]).decode().strip()!=volume:
+        raise ValueError('MemoryD restore volume could not be created')
+    _memoryd_rollout_require_unused_volume(volume,rollout_id)
+    # The unique helper is removed by its exact container ID. Preserve the
+    # volume and backup on failure for reconciliation.
+    helper=run(['docker','create','--pull=never','--network=none','--no-healthcheck',
+                '--read-only','--cap-drop=ALL','--security-opt=no-new-privileges',
+                '--user','10001:10001','--memory=256m','--cpus=0.5',
+                '--tmpfs','/tmp:rw,nosuid,nodev,size=64m,mode=1777',
+                '--mount','type=volume,source='+volume+',target=/data',
+                '--entrypoint','/bin/sleep',MEMORYD_IMAGE,'infinity']).decode().strip()
+    if not re.fullmatch(r'[a-f0-9]{64}',helper):
+        raise ValueError('MemoryD restore helper identity is invalid')
+    try:
+        run(['docker','start',helper])
+        _memoryd_restore_target(helper,present=False)
+        _memoryd_restore_exec(helper,'/bin/mkdir','-m','0700','/tmp/restore')
+        for name in ('backup.db','backup.db.manifest.json'):
+            _memoryd_restore_pipe(helper,capture/name,'/tmp/restore/'+name)
+        cli=['/usr/local/bin/codex-memoryd','--local','--db','/tmp/restore/unused.db','backup']
+        backup='/tmp/restore/backup.db'
+        restore=['--from',backup,'--target','/data/memory.db']
+        verified=json.loads(_memoryd_restore_exec(helper,*cli,'verify','--path',backup))
+        if not _memoryd_restore_verified_report(verified,facts):
+            raise ValueError('MemoryD rollout backup verification failed')
+        preview=json.loads(_memoryd_restore_exec(helper,*cli,'restore-preview',*restore))
+        if (preview.get('safe_to_apply') is not True or preview.get('target_exists') is not False
+                or not _memoryd_restore_verified_report(preview.get('verify'),facts)):
+            raise ValueError('MemoryD rollout restore preview is unsafe')
+        applied=json.loads(_memoryd_restore_exec(helper,*cli,'restore-apply',*restore))
+        if (applied.get('restored') is not True or applied.get('prior_backup') is not None
+                or applied.get('target_path')!='/data/memory.db'):
+            raise ValueError('MemoryD rollout fresh restore was not verified')
+        _memoryd_restore_exec(helper,'/usr/bin/sync','-f','/data/memory.db','/data')
+    finally:
+        run(['docker','rm','-f',helper])
+    _memoryd_rollout_verify_prepared_volume(volume,rollout_id,facts['backup_sha256'])
+
+
+def memoryd_rollout_backend_restore(data):
+    """Capture and restore under the already latched deployment fence."""
+    path,intent,_=_memoryd_rollout_intent(data)
+    if (intent['status']!='prepared' or not _memoryd_backend_release_pin(intent.get('backend_release_image'))
+            or intent.get('backend_prepared') or intent.get('backend_switch')
+            or not _memoryd_rollout_workers_clear()):
+        raise ValueError('MemoryD restore requires a new, exclusive backend fence')
+    _memoryd_rollout_verify_read_app(intent)
+    original_private=globals()['private']
+    def fenced_private(path):
+        if path in (STORE/'current.json',STATE/'bootstrap/memoryd-adapter-image.json'):
+            return _memoryd_read_owned(path,mode=0o400)
+        return original_private(path)
+    capture=path.with_suffix('.capture')
+    globals()['private']=fenced_private
+    try:
+        _memoryd_rollout_require_readonly_source(memoryd_health())
+        facts=capture_memoryd(capture,include_source_digest=True)
+    finally:
+        globals()['private']=original_private
+    if facts.get('status')!='captured' or facts.get('adapter_sha256')!=intent['old_adapter_sha256']:
+        raise ValueError('MemoryD fenced capture did not match the original adapter')
+    for phase in ('rollback','candidate'):
+        _memoryd_rollout_restore_volume(f"codex-memoryd-{data['rollout_id']}-{phase}",
+                                        data['rollout_id'],capture,facts)
+    _memoryd_rollout_exclusion(data['rollout_id'])
+    _memoryd_rollout_verify_read_app(intent)
+    intent['backend_prepared']={key:facts[key] for key in (
+        'backup_sha256','backup_manifest_sha256','source_sha256')}
+    write(path,intent)
+    return {'status':'prepared','rollout_id':data['rollout_id'],
+            'backup_sha256':facts['backup_sha256'],'identity_preserved':True}
+
+
+def _memoryd_rollout_require_unused_volume(volume, rollout_id):
     rows=json.loads(run(['docker','volume','inspect',volume]))
     if (len(rows)!=1 or rows[0].get('Name')!=volume or rows[0].get('Driver')!='local'
             or rows[0].get('Scope')!='local' or (rows[0].get('Options') or {})
@@ -1255,6 +1357,10 @@ def _memoryd_rollout_verify_prepared_volume(volume, rollout_id, backup_sha256):
         raise ValueError('MemoryD prepared volume does not belong to this rollout')
     if run(['docker','ps','-aq','--filter','volume='+volume]).strip():
         raise ValueError('MemoryD prepared volume is already attached')
+
+
+def _memoryd_rollout_verify_prepared_volume(volume, rollout_id, backup_sha256):
+    _memoryd_rollout_require_unused_volume(volume,rollout_id)
     digest=run(['docker','run','--rm','--pull','never','--network','none','--no-healthcheck',
                 '--read-only','--user','10001:10001','--mount',
                 'type=volume,source='+volume+',target=/data,readonly,volume-nocopy',
@@ -1267,6 +1373,19 @@ def _memoryd_rollout_verify_prepared_volume(volume, rollout_id, backup_sha256):
         raise ValueError('MemoryD prepared volume does not match the reviewed backup')
 
 
+def memoryd_rollout_backend_baseline(data):
+    _,intent,old=_memoryd_rollout_intent(data)
+    if intent['status']!='prepared' or not intent.get('backend_prepared'):
+        raise ValueError('MemoryD backend fence and restores are not prepared')
+    pin=_memoryd_json(old)
+    current=_memoryd_json(_memoryd_read_owned(STORE/'current.json',mode=0o400))
+    return {'manifest':current['manifest'],'candidate_adapter_sha256':intent['new_adapter_sha256'],
+            'controller_sha':intent['controller_sha'],
+            'docker_config':str(ensure_anonymous_docker_config(fenced=True)),
+            'prior':{'status':'captured','backend_image':MEMORYD_IMAGE,
+                     'adapter_image':pin['image'],'adapter_sha256':pin['adapter_sha256']}}
+
+
 def memoryd_rollout_backend(data, *, verify=False):
     """Authorize or verify one backend switch under the existing rollout fence."""
     if not isinstance(data,dict) or set(data)!={'rollout_id','phase','image','release_image','backup_sha256'}:
@@ -1276,8 +1395,7 @@ def memoryd_rollout_backend(data, *, verify=False):
     image_pattern=r'ghcr\.io/joshyorko/codex-memoryd@sha256:[a-f0-9]{64}'
     if (phase not in ('candidate','rollback') or not isinstance(image,str)
             or not re.fullmatch(image_pattern,image)
-            or not isinstance(release,str) or not re.fullmatch(image_pattern,release)
-            or release==MEMORYD_IMAGE or image!=(release if phase=='candidate' else MEMORYD_IMAGE)
+            or not _memoryd_backend_release_pin(release) or image!=(release if phase=='candidate' else MEMORYD_IMAGE)
             or not isinstance(backup_sha256,str) or not re.fullmatch(r'[a-f0-9]{64}',backup_sha256)):
         raise ValueError('MemoryD backend switch pin is invalid')
     path,intent,_=_memoryd_rollout_intent({'rollout_id':data['rollout_id']})
@@ -1286,6 +1404,10 @@ def memoryd_rollout_backend(data, *, verify=False):
     volume=f"codex-memoryd-{data['rollout_id']}-{phase}"
     selected={'phase':phase,'image':image,'volume':volume,
               'release_image':release,'backup_sha256':backup_sha256}
+    preparation=intent.get('backend_prepared',{})
+    if (intent.get('backend_release_image')!=release
+            or preparation.get('backup_sha256')!=backup_sha256):
+        raise ValueError('MemoryD switch pins differ from the verified preparation')
     previous=intent.get('backend_switch')
     if verify:
         if previous!=selected:
@@ -1310,11 +1432,19 @@ def memoryd_rollout_backend(data, *, verify=False):
             or phase=='rollback' and (not previous or previous['phase']!='candidate')):
         raise ValueError('MemoryD backend switch order is invalid; reconcile before retry')
     if phase=='candidate':
+        if _memoryd_rollout_container_identities()!=intent['container_identities']:
+            raise ValueError('MemoryD source service changed after preparation')
+        _memoryd_rollout_verify_read_app(intent)
         _memoryd_rollout_verify_prepared_volume(
             f"codex-memoryd-{data['rollout_id']}-rollback",data['rollout_id'],backup_sha256)
     elif previous.get('release_image')!=release or previous.get('backup_sha256')!=backup_sha256:
         raise ValueError('MemoryD rollback pins differ from the fenced candidate')
     _memoryd_rollout_verify_prepared_volume(volume,data['rollout_id'],backup_sha256)
+    if phase=='candidate':
+        with tempfile.TemporaryFile(dir=path.parent) as spool:
+            _memoryd_capture_readonly_snapshot(intent['adapter_image'],spool)
+            if hashlib.file_digest(spool,'sha256').hexdigest()!=preparation['source_sha256']:
+                raise ValueError('MemoryD source changed after the fenced backup')
     intent['backend_switch']=selected
     write(path,intent)
     return {'status':'switch-recorded','phase':phase}
@@ -2057,9 +2187,10 @@ def _memoryd_snapshot_files(directory, health):
         (adapter_dir / name).chmod(0o600)
     if run([*command, 'stat', '-c', '%d:%i', '--', '/data/memory.db']).decode().strip() != source_identity:
         raise ValueError('MemoryD source changed during backup')
+    return source_hash
 
 
-def capture_memoryd(directory, *, expected=None):
+def capture_memoryd(directory, *, expected=None, include_source_digest=False):
     before = memoryd_capture_preflight()
     if expected is not None and expected != before:
         raise ValueError('MemoryD state changed before capture')
@@ -2072,8 +2203,10 @@ def capture_memoryd(directory, *, expected=None):
     if (health.get('memoryd_image') != MEMORYD_IMAGE or not isinstance(image, str)
             or not re.fullmatch(r'ghcr\.io/joshyorko/codex-action-server@sha256:[a-f0-9]{64}', image)):
         raise ValueError('MemoryD capture image identity is invalid')
-    _memoryd_snapshot_files(directory, health)
+    source_sha256=_memoryd_snapshot_files(directory, health)
     facts = _validate_memoryd_capture(directory)
+    if include_source_digest:
+        facts['source_sha256']=source_sha256
     if before.get('legacy_guard'):
         _memoryd_guard_snapshot(directory/'backup.db',before['legacy_guard'])
     if facts['adapter_sha256'] != health.get('adapter_sha256') or memoryd_capture_preflight() != before:
@@ -5052,7 +5185,7 @@ def main():
                         'devsy-tap-reconcile-plan','devsy-tap-reconcile',
                         'devsy-tap-rollback-plan','devsy-tap-rollback'):
         STORE.mkdir(mode=0o700,exist_ok=True)
-    data=json.load(sys.stdin) if action in ('job-app-socket-runtime','job-app-origins-exact','job-app-origins-compatible','job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-backend-prepare','memoryd-rollout-backend-verify','memoryd-rollout-backend-baseline','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
+    data=json.load(sys.stdin) if action in ('job-app-socket-runtime','job-app-origins-exact','job-app-origins-compatible','job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-backend-prepare','memoryd-rollout-backend-verify','memoryd-rollout-backend-baseline','memoryd-rollout-backend-begin','memoryd-rollout-backend-restore','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
     if action == 'backup':
         raw = sys.stdin.read()
         data = json.loads(raw) if raw else {}
@@ -5131,16 +5264,11 @@ def main():
         if not isinstance(data,dict) or set(data)!={'rollout_id'} or not re.fullmatch(r'[a-f0-9]{32}',str(data.get('rollout_id',''))):
             raise ValueError('MemoryD rollout identity is invalid')
         _memoryd_rollout_exclusion(data['rollout_id']);result={'owned':True}
-    elif action=='memoryd-rollout-backend-baseline':
-        _,intent,old=_memoryd_rollout_intent(data)
-        if intent['status']!='prepared':raise ValueError('MemoryD backend fence is not prepared')
-        pin=_memoryd_json(old)
-        current=_memoryd_json(_memoryd_read_owned(STORE/'current.json',mode=0o400))
-        result={'manifest':current['manifest'],'candidate_adapter_sha256':intent['new_adapter_sha256'],
-                'prior':{'status':'captured','backend_image':MEMORYD_IMAGE,
-                'adapter_image':pin['image'],'adapter_sha256':pin['adapter_sha256']}}
+    elif action=='memoryd-rollout-backend-baseline':result=memoryd_rollout_backend_baseline(data)
     elif action in ('memoryd-rollout-backend-prepare','memoryd-rollout-backend-verify'):
         result=memoryd_rollout_backend(data,verify=action.endswith('-verify'))
+    elif action=='memoryd-rollout-backend-begin':result=memoryd_rollout_begin(data,backend=True)
+    elif action=='memoryd-rollout-backend-restore':result=memoryd_rollout_backend_restore(data)
     elif action=='memoryd-rollout-begin':result=memoryd_rollout_begin(data)
     elif action=='memoryd-rollout-wait':result=memoryd_rollout_wait(data)
     elif action=='memoryd-rollout-select':result=memoryd_rollout_select(data)
