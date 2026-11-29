@@ -118,22 +118,55 @@ def reconcile_sources(http, baseline, *, restore=False):
 
 
 def discover(session, baseline):
+    """Report actual catalog readiness without treating search formatting as deployment health."""
     from compose_control import execution
 
-    counts = {}
+    counts, issues = {}, {}
     for key, spec in APP_CONTRACTS.items():
         slug = spec["slug"]
-        code = "return (await tools.search(" + json.dumps({"namespace": slug, "limit": 50}) + ")).items.map(t => t.path);"
-        reply = execution(session.call("tools/call", {"name": "execute", "arguments": {"code": code}}))
-        run = reply.get("execution", {})
-        common = f"tools.{slug}."
-        qualified = f"{common}profiles[{json.dumps(baseline[key]['profile'])}]."
         expected = set(loopback_catalog(key))
-        paths = run.get("value")
-        if (reply.get("status") != "completed" or run.get("ok") is not True
-                or not isinstance(paths, list) or len(paths) != len(expected)
-                or not all(isinstance(path, str) and path.startswith(common) for path in paths)
-                or {path.removeprefix(qualified).removeprefix(common) for path in paths} != expected):
-            raise ValueError("Private job catalog differs from reviewed contract")
-        counts[key] = len(paths)
-    return counts
+        # Executor uses bracket notation for slugs that contain hyphens.
+        common = (f"tools[{json.dumps(slug)}].", f"tools.{slug}.")
+        profile = f"profiles[{json.dumps(baseline[key]['profile'])}]."
+        prefixes = tuple(p + profile for p in common) + common
+        code = (
+            "let page = await tools.search(" + json.dumps({"namespace": slug, "limit": 50}) + ");"
+            "const paths = page.items.map(t => t.path);"
+            "for (let i = 0; page.next && i < 10; i++) {"
+            "page = await tools.search(page.next);"
+            "paths.push(...page.items.map(t => t.path));}"
+            "return {paths, remaining: page.remaining, next: page.next};"
+        )
+        names = set()
+        try:
+            reply = execution(session.call("tools/call", {"name": "execute", "arguments": {"code": code}}))
+            run = reply.get("execution", {})
+            unavailable = [row for row in reply.get("unavailableApps", []) if row.get("app") == baseline[key]["id"]]
+            if unavailable:
+                try:
+                    reason = json.loads(unavailable[0].get("reason", "{}")).get("code")
+                except (TypeError, ValueError, AttributeError):
+                    reason = None
+                # Report only a bounded error code, never arbitrary provider text.
+                issues[key] = reason if isinstance(reason, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", reason) else "AppUnavailable"
+            elif reply.get("status") != "completed" or run.get("ok") is not True:
+                issues[key] = "ExecutorSearchFailed"
+            else:
+                value = run.get("value")
+                if not isinstance(value, dict) or not isinstance(value.get("paths"), list):
+                    issues[key] = "UnexpectedSearchResult"
+                else:
+                    for path in value["paths"]:
+                        prefix = next((p for p in prefixes if isinstance(path, str) and path.startswith(p)), None)
+                        if prefix:
+                            names.add(path[len(prefix):])
+                        else:
+                            issues[key] = "UnexpectedToolPath"
+                    if value.get("next") or value.get("remaining"):
+                        issues[key] = "IncompleteSearch"
+                    elif names != expected:
+                        issues[key] = "CatalogMismatch"
+        except Exception:
+            issues[key] = "ExecutorSearchFailed"
+        counts[key] = len(names & expected)
+    return {"catalogs": counts, "discovery_issues": issues}

@@ -2047,7 +2047,11 @@ def job_app_socket_workflow(operation, attempt, directory):
         ready('verify')
         phase = 'executor-discovery-commit'
         result = ready('commit')
-        return {'status':'accepted','catalogs':result['catalogs']}
+        report = {'status':'accepted','catalogs':result['catalogs']}
+        if result.get('discovery_issues'):
+            report.update(status='deployed-awaiting-discovery',
+                          discovery_issues=result['discovery_issues'])
+        return report
     except Exception as error:
         phase = {
             'VM job-app-socket-runtime refused; Deployment boundary refused: Job source or profile reconciliation failed': 'executor-profile-reconcile',

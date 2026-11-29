@@ -10,7 +10,7 @@ EXPECTED = {
     "job-app-route-deploy": "accepted",
     "job-app-route-recover": "rolled-back",
 }
-STATUSES = set(EXPECTED.values()) | {"prerequisites-blocked", "recovery-required"}
+STATUSES = set(EXPECTED.values()) | {"prerequisites-blocked", "recovery-required", "deployed-awaiting-discovery"}
 REASONS = {"socket-peer-files-invalid", "app-publisher-receipt-missing", "socket-rollout-already-journaled",
            "pi-admission-not-ready", "image_not_qualified", "tailnet_policy_unverified", "release_pin_unverified",
            "executor-origins-differ", "executor-reboot", "socket-bridge-start",
@@ -39,7 +39,19 @@ def main(operation, original):
             if report.get("catalogs") != {"tracker": 11, "easy_apply": 36}:
                 raise ValueError
             print("Tracker 11; Easy Apply 36")
-        return int(status != EXPECTED[operation])
+        if status == "deployed-awaiting-discovery":
+            counts = report["catalogs"]
+            issues = report["discovery_issues"]
+            if set(counts) != {"tracker", "easy_apply"}:
+                raise ValueError
+            print(f"Tracker {counts['tracker']}/11; Easy Apply {counts['easy_apply']}/36")
+            for app, code in sorted(issues.items()):
+                if app in counts and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", code):
+                    print(f"{app}: {code}")
+        # Discovery issues are reported, not a reason to undo an isolated route.
+        # A successful route deployment is not a claim that tool discovery passed.
+        return int(status != EXPECTED[operation] and not (
+            operation == "job-app-route-deploy" and status == "deployed-awaiting-discovery"))
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         print("Route controller refused. Details withheld.", file=sys.stderr)
         return 1

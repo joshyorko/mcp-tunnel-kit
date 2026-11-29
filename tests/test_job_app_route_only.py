@@ -217,3 +217,50 @@ def test_socket_reconciles_the_existing_profile_for_the_active_deployment():
     http.request.side_effect = [({"activeDeployment": "dpl_new"}, {}), ([ready], {})]
     reconcile_profile(http, prefix, app_id, profile_id, restore=False)
     assert http.request.call_count == 6
+
+
+def test_executor_discovery_uses_bracket_paths_and_paginates(monkeypatch):
+    from job_app_socket_cutover import discover
+    from job_app_executor import APP_CONTRACTS, loopback_catalog
+    import compose_control
+
+    baseline = {key: {"id": "app_" + key, "profile": "ins_" + key}
+                for key in APP_CONTRACTS}
+
+    class Session:
+        def call(self, method, payload):
+            code = payload["arguments"]["code"]
+            assert "page.next" in code and "tools.search(page.next)" in code
+            key = "tracker" if "job-hunt-tracker" in code else "easy_apply"
+            slug = APP_CONTRACTS[key]["slug"]
+            paths = [f'tools["{slug}"].{name}' for name in loopback_catalog(key)]
+            return {"status": "completed", "execution": {"ok": True,
+                    "value": {"paths": paths, "next": None, "remaining": 0}}}
+
+    monkeypatch.setattr(compose_control, "execution", lambda value: value)
+    assert discover(Session(), baseline) == {
+        "catalogs": {"tracker": 11, "easy_apply": 36}, "discovery_issues": {},
+    }
+
+
+def test_executor_discovery_failure_reports_account_error_without_throwing(monkeypatch):
+    from job_app_socket_cutover import discover
+    from job_app_executor import APP_CONTRACTS
+    import compose_control
+
+    baseline = {key: {"id": "app_" + key, "profile": "ins_" + key}
+                for key in APP_CONTRACTS}
+
+    class Session:
+        def call(self, method, payload):
+            return {"status": "completed", "execution": {"ok": True, "value": {}},
+                    "unavailableApps": [
+                        {"app": row["id"], "reason": '{"code":"AccountRequired"}'}
+                        for row in baseline.values()
+                    ]}
+
+    monkeypatch.setattr(compose_control, "execution", lambda value: value)
+    assert discover(Session(), baseline) == {
+        "catalogs": {"tracker": 0, "easy_apply": 0},
+        "discovery_issues": {"tracker": "AccountRequired", "easy_apply": "AccountRequired"},
+    }

@@ -4797,13 +4797,13 @@ for host in sys.argv[1:]:
                     reconcile_sources(http, existing['sources'])
                 except Exception:
                     raise ValueError('Job source or profile reconciliation failed') from None
-            try:
-                counts = discover(session, existing['sources'])
-            except Exception:
-                raise ValueError('Job catalog discovery failed') from None
-            if phase == 'commit':
-                write(journal,{**existing,'phase':'accepted'})
-            return {'status':'ready','catalogs':counts}
+            if phase == 'verify':
+                # Reconciliation and namespace isolation are the deployment gate.
+                # A search result is a separate consumer-readiness signal.
+                return {'status':'ready'}
+            report = discover(session, existing['sources'])
+            write(journal,{**existing,'phase':'accepted'})
+            return {'status':'ready',**report}
     if phase == 'restore':
         http, _ = executor_session()
         reconcile_sources(http,existing['sources'],restore=True)
