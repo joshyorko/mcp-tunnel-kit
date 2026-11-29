@@ -9,7 +9,7 @@ from instance_profile import coordination_directory
 
 _REPOSITORIES = {
     "cas": "ghcr.io/joshyorko/codex-action-server",
-    "executor": "ghcr.io/usefulsoftwareco/executor-selfhost:2.0.0-beta.12",
+    "executor": "ghcr.io/usefulsoftwareco/executor-selfhost:2.0.0-beta.79",
     "schema_proxy": "ghcr.io/joshyorko/codex-action-server",
     "tunnel": "ghcr.io/openai/tunnel-client:v0.0.15",
 }
