@@ -109,7 +109,7 @@ def native(argv):
     if not current or current.get('authority') != 'kamal':
         raise ValueError('Native diagnostics require recorded Kamal ownership')
     with tempfile.TemporaryDirectory(prefix='mcp-local-kamal-native-') as directory:
-        config = deploy.configuration(directory, current['manifest'])
+        config = deploy.configuration(directory, current['manifest'], job_app_origins=None)
         accessories = json.loads(config.read_text())['accessories']
         # Kamal supplies its own options/parser. Only expand our historical "all"
         # alias, and skip accessories whose logging driver intentionally is none.
@@ -150,7 +150,7 @@ def lifecycle(operation, target):
             state = deploy.remote('memoryd-inventory')
             if memoryd_stopped(state):
                 return {'operation': operation, **state}
-            config = deploy.configuration(directory, current['manifest'])
+            config = deploy.configuration(directory, current['manifest'], job_app_origins=None)
             for name in reversed(deploy.MEMORYD_ORDER):
                 item = state['services'].get('mcp-control-plane-' + name)
                 if item and item['state'] not in ('exited', 'created'):
@@ -159,7 +159,9 @@ def lifecycle(operation, target):
             if not memoryd_stopped(after):
                 raise RuntimeError('MemoryD accessories did not stop; persistent data was retained')
             return {'operation': operation, **after}
-        before = deploy.remote('lifecycle-check')
+        before = (deploy.remote('lifecycle-stop-check') if operation == 'stop'
+                  else deploy.remote('status') if operation == 'details'
+                  else deploy.remote('lifecycle-check'))
         if target == 'memoryd':
             state = deploy.remote('memoryd-status')
             if operation == 'details':
@@ -184,11 +186,13 @@ def lifecycle(operation, target):
             if not memoryd_stopped(memoryd):
                 raise ValueError('Stop MemoryD first: bin/kamal accessory stop memoryd')
         current = deploy.remote('current')
-        config = deploy.configuration(directory, current['manifest'])
+        config = (deploy.configuration(directory, current['manifest'], job_app_origins=None)
+                  if operation == 'stop' else deploy.configuration(directory, current['manifest']))
         names = list(deploy.ORDER) if target == 'all' else [target]
         if operation == 'stop':
             for name in reversed(names):
-                deploy.kamal(config, 'stop', name)
+                if name in before['inventory']:
+                    deploy.kamal(config, 'stop', name)
             if target == 'all':
                 deploy.remote('devsy-stop')
         else:
@@ -204,7 +208,7 @@ def lifecycle(operation, target):
                 if deploy.remote('snapshot')['identity'] != current['identity']:
                     raise RuntimeError('Started services do not match the recorded Executor identity')
         after = deploy.remote('status')
-        if operation == 'stop' and any(after['inventory'][name]['state'] not in ('exited', 'created') for name in names):
+        if operation == 'stop' and any(after['inventory'][name]['state'] not in ('exited', 'created') for name in names if name in after['inventory']):
             raise RuntimeError('A requested accessory did not stop')
         if target == 'all' and operation == 'stop':
             memoryd = deploy.remote('memoryd-inventory')

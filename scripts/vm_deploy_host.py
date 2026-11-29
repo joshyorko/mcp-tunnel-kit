@@ -3589,13 +3589,15 @@ def memoryd_reconcile_identity(data):
             'current_identity_matches':True,'previous_receipt_preserved':'previous' in documents}
 
 
-def lifecycle_check():
+def lifecycle_check(*, stopping=False):
     current=json.loads(private(STORE/'current.json'))
     if current['authority']!='kamal':raise ValueError('Local lifecycle requires accepted Kamal ownership')
     _,groups,tunnels=inspect()
     if any(r and (r['State']['Running'] or r['State'].get('Paused')) for r in groups['compose'].values()):
         raise ValueError('Compose is active; Kamal start/stop refused')
     for name,r in groups['kamal'].items():
+        if stopping and r is None:
+            continue
         if not r or r['Config'].get('Labels',{}).get('service')!=NAMES['kamal'][name]:
             raise ValueError('Local lifecycle requires all existing owned accessories')
     writers=run(['docker','ps','--filter','volume=codex-control-plane_executor-data','--format','{{.Names}}']).decode().split()
@@ -5360,6 +5362,7 @@ def main():
     elif action=='memoryd-base-identity':result={'identity':identity(NAMES['kamal']['executor'],exclude_memoryd=True)}
     elif action=='memoryd-identity-reconcile':result=memoryd_reconcile_identity(data)
     elif action=='lifecycle-check':result=lifecycle_check()
+    elif action=='lifecycle-stop-check':result=lifecycle_check(stopping=True)
     elif action=='identity-check':
         if identity(NAMES['kamal']['executor'])!=json.loads(private(STORE/'current.json'))['identity']:
             raise ValueError('Executor identity differs from recorded generation; tunnel start refused')

@@ -41,7 +41,7 @@ def native_cli(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.deploy, 'trusted_context', lambda *_args, **_kwargs: calls.append('trust'))
     monkeypatch.setattr(cli.deploy, 'remote', lambda action: calls.append(action) or
                         {'authority': 'kamal', 'manifest': {}})
-    monkeypatch.setattr(cli.deploy, 'configuration', lambda *_: config)
+    monkeypatch.setattr(cli.deploy, 'configuration', lambda *_, **kwargs: config)
     monkeypatch.setattr(cli.deploy, 'profile', lambda: {'state_dir': '/private/state'})
     def run(argv, **kwargs):
         if '--config-file' in argv:
@@ -456,7 +456,7 @@ def test_full_lifecycle_orders_dependencies_and_waits_before_next_start(operatio
     if operation == 'stop':
         names.reverse()
     assert [data for action, data in calls if action == 'kamal'] == [(operation, name) for name in names]
-    assert calls[0][0] == 'lifecycle-check'
+    assert calls[0][0] == ('lifecycle-stop-check' if operation == 'stop' else 'lifecycle-check')
     if operation == 'start':
         assert calls.index(('devsy-ensure', None)) < calls.index(('kamal', ('start', 'executor')))
         assert calls.index(('identity-check', None)) < calls.index(('kamal', ('start', 'tunnel')))
@@ -507,3 +507,42 @@ def test_stopped_stack_cannot_start_with_a_competing_owner(conflict):
         with pytest.raises(ValueError):
             host.lifecycle_check()
     status.assert_not_called()
+
+
+@pytest.mark.parametrize('conflict', ['missing', 'wrong-label', 'writer'])
+def test_stop_check_allows_missing_accessory_but_preserves_ownership(conflict):
+    inventory = groups()
+    inventory['kamal']['cas'] = None
+    if conflict == 'wrong-label':
+        inventory['kamal']['executor']['Config']['Labels']['service'] = 'foreign'
+    with patch.object(host, 'private', return_value=b'{"authority":"kamal"}'), \
+         patch.object(host, 'inspect', return_value=('kamal', inventory, [])), \
+         patch.object(host, 'run', return_value=b'foreign\n' if conflict == 'writer' else b''), \
+         patch.object(host, 'status', return_value={'inventory': {}}):
+        if conflict == 'missing':
+            assert host.lifecycle_check(stopping=True) == {'inventory': {}}
+            with pytest.raises(ValueError):
+                host.lifecycle_check()
+        else:
+            with pytest.raises(ValueError):
+                host.lifecycle_check(stopping=True)
+
+
+def test_stop_skips_missing_service_and_does_not_resolve_replacement_origins(tmp_path):
+    existing = state(False)
+    del existing['inventory']['cas']
+    stopped = []
+    def remote(action, data=None):
+        if action == 'current':
+            return {'manifest': {}}
+        if action == 'memoryd-inventory':
+            return {'services': {}}
+        assert action in ('lifecycle-stop-check', 'status', 'devsy-stop')
+        return existing
+    with patch.object(cli.deploy, 'lock', return_value=nullcontext()), \
+         patch.object(cli.deploy, 'remote', side_effect=remote), \
+         patch.object(cli.deploy, 'configuration', return_value=tmp_path / 'config') as config, \
+         patch.object(cli.deploy, 'kamal', side_effect=lambda c, a, n: stopped.append(n)):
+        cli.lifecycle('stop', 'all')
+    assert stopped == ['tunnel', 'schema-proxy', 'executor']
+    config.assert_called_once_with(config.call_args.args[0], {}, job_app_origins=None)
