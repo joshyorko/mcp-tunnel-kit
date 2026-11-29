@@ -4565,7 +4565,7 @@ def devsy_start():
 
 
 
-def _job_app_origins_enabled(gateway):
+def _job_app_live_origins():
     _,groups,_=inspect()
     selected=groups['kamal']['executor']
     if not selected or not selected['State']['Running']:
@@ -4576,10 +4576,22 @@ def _job_app_origins_enabled(gateway):
     if len(values)!=1:
         raise ValueError('Unexpected Executor origin inventory')
     origins=json.loads(values[0])
-    pair={f'http://{gateway}:8091',f'http://{gateway}:8092'}
-    if not isinstance(origins,list):
+    if not isinstance(origins,list) or not all(isinstance(value,str) for value in origins):
         raise ValueError('Unexpected Executor origin inventory')
-    intersection=pair.intersection(origins)
+    return origins
+
+
+def _job_app_origins_compatible(candidate, gateway):
+    pair = {f'http://{gateway}:8091', f'http://{gateway}:8092'}
+    if not isinstance(candidate,list) or not all(isinstance(value,str) for value in candidate):
+        raise ValueError('Invalid rendered origin inventory')
+    return ([value for value in _job_app_live_origins() if value not in pair] ==
+            [value for value in candidate if value not in pair])
+
+
+def _job_app_origins_enabled(gateway):
+    pair={f'http://{gateway}:8091',f'http://{gateway}:8092'}
+    intersection=pair.intersection(_job_app_live_origins())
     if intersection and intersection!=pair:
         raise ValueError('Partial job app origins require reconciliation')
     return intersection==pair
@@ -4677,6 +4689,9 @@ def job_app_runtime(data):
         raise ValueError('Invalid Executor job origin receipt')
     if prior and prior['phase']=='pending' and prior['generation']!=generation:
         raise ValueError('An Executor job origin generation remains pending')
+    if (phase=='rollback' and prior and prior['phase']!='rolled-back'
+            and (prior['generation'],prior['attempt'])!=(generation,attempt)):
+        raise ValueError('Executor job origin rollback requires its original generation and attempt')
     if phase=='apply':
         if (not prior or prior['generation']!=generation or prior['phase']=='rolled-back'
                 or prior['phase']=='accepted' and prior['attempt']!=attempt):
@@ -4741,7 +4756,7 @@ def main():
                         'devsy-tap-reconcile-plan','devsy-tap-reconcile',
                         'devsy-tap-rollback-plan','devsy-tap-rollback'):
         STORE.mkdir(mode=0o700,exist_ok=True)
-    data=json.load(sys.stdin) if action in ('job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
+    data=json.load(sys.stdin) if action in ('job-app-origins-compatible','job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
     if action == 'backup':
         raw = sys.stdin.read()
         data = json.loads(raw) if raw else {}
@@ -4791,6 +4806,7 @@ def main():
             },
         }
     elif action=='job-app-origin-policy':result=job_app_origin_policy()
+    elif action=='job-app-origins-compatible':result={'compatible':_job_app_origins_compatible(data,NETWORK['gateway'])}
     elif action=='job-app-runtime':
         try:result=job_app_runtime(data)
         except Exception:result={'status':'blocked','reason':'vm-job-app-runtime-unready'}

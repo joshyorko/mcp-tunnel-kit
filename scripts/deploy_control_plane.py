@@ -79,6 +79,18 @@ def _private_memoryd_writer_dispatch(env):
     )
 
 
+JOB_ROUTE_OPERATIONS = ('job-app-route-deploy', 'job-app-route-recover')
+
+
+def private_job_route_dispatch(env):
+    return (
+        env.get('GITHUB_REPOSITORY') == 'joshyorko/mcp-tunnel-kit-deploy'
+        and env.get('GITHUB_WORKFLOW_REF') ==
+        'joshyorko/mcp-tunnel-kit-deploy/.github/workflows/job-app-route.yml@refs/heads/main'
+        and env.get('GITHUB_ACTOR') == env.get('GITHUB_TRIGGERING_ACTOR') == 'joshyorko'
+    )
+
+
 def trusted_context(env, local=False, operation=None):
     if INSTANCE is None:raise ValueError('Private instance profile must be loaded before deployment')
     if not (local and LOCAL_CONFIGURED):
@@ -91,9 +103,11 @@ def trusted_context(env, local=False, operation=None):
             and operation in ('executor-preflight', 'executor-redeploy-pinned')
         )
         private_writer = operation == 'memoryd-upgrade' and _private_memoryd_writer_dispatch(env)
+        private_route = operation in JOB_ROUTE_OPERATIONS and private_job_route_dispatch(env)
         if not local and (
             LOCAL_CONFIGURED
-            or (repository != 'joshyorko/mcp-tunnel-kit' and not (private_recovery or private_writer))
+            or (repository != 'joshyorko/mcp-tunnel-kit' and not (private_recovery or private_writer or private_route))
+            or (operation in JOB_ROUTE_OPERATIONS and not private_route)
             or (operation == 'memoryd-upgrade' and not private_writer)
             or env.get('GITHUB_REF') != 'refs/heads/main'
             or env.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
@@ -361,14 +375,11 @@ def configuration(directory,manifest,*,allow_memoryd_mcp=True,memoryd_recovery=N
         if coordination_policy_dir is not None:
             selected['cas_coordination_policy_dir'] = coordination_policy_dir
     if job_app_origins is _JOB_ORIGINS_DEFAULT:
-        from job_app_release import qualify
-        release=json.loads(JOB_APP_RELEASE_PATH.read_text())
         job_app_origins=None
-        if qualify(release)['status']=='manifest-qualified':
-            desired=remote('job-app-origin-policy')
-            if desired.get('enabled') is True:
-                gateway=selected['network']['gateway']
-                job_app_origins={'tracker':f'http://{gateway}:8091','easy_apply':f'http://{gateway}:8092'}
+        desired=remote('job-app-origin-policy')
+        if desired.get('enabled') is True:
+            gateway=selected['network']['gateway']
+            job_app_origins={'tracker':f'http://{gateway}:8091','easy_apply':f'http://{gateway}:8092'}
     params = dict(allow_memoryd_mcp=allow_memoryd_mcp, memoryd_recovery=memoryd_recovery, cas_retired=cas_retired)
     if memoryd_writer:
         params['memoryd_writer'] = True
@@ -1820,29 +1831,29 @@ def redeploy_pinned_executor(directory):
 
 
 
-def job_apps_workflow(operation, directory):
+def job_apps_workflow(operation, directory, *, route_attempt=None):
     """The protected runner holds the existing VM deployment lock."""
     from job_app_release import ForcedSSH, github_protection, operate, qualify
-    lock_manifest=json.loads(JOB_APP_RELEASE_PATH.read_text())
-    initial=qualify(lock_manifest)
-    env_review=github_protection(os.environ.get('JOB_APPS_GITHUB_TOKEN'))
-    if initial['status']!='manifest-qualified':
+    lock_manifest = None if route_attempt is not None else json.loads(JOB_APP_RELEASE_PATH.read_text())
+    initial = qualify(lock_manifest) if lock_manifest is not None else None
+    env_review = github_protection(os.environ.get('JOB_APPS_GITHUB_TOKEN')) if initial is not None else False
+    if initial is not None and initial['status']!='manifest-qualified':
         if operation=='preflight':
             from job_app_release import runner_ack
             receipt=runner_ack(Path.home()/'.config/mcp-control-plane/pi5-02-preflight')
             return {**initial,'github_owner_approval_rule':env_review,
                     'runner_transport':receipt}
         return {**initial,'github_owner_approval_rule':env_review}
-    if not env_review and operation!='preflight':
+    if route_attempt is None and not env_review and operation!='preflight':
         return {'status':'prerequisites-blocked','github_owner_approval_rule':False}
     if operation=='preflight':
         operation='check'
-    pi=ForcedSSH(DEFAULT_SSH.parent/'job-apps')
+    pi=ForcedSSH(DEFAULT_SSH.parent/'job-apps', route_only=route_attempt is not None)
     baseline={}
     gateway=profile()['network']['gateway']
     origins={'tracker':f'http://{gateway}:8091','easy_apply':f'http://{gateway}:8092'}
 
-    def reboot(candidate):
+    def executor_render(candidate):
         current=remote('current')
         if not current or current.get('authority')!='kamal' or (
                 current['manifest']['images']['executor']!=PINNED_WORKING_EXECUTOR):
@@ -1855,6 +1866,16 @@ def job_apps_workflow(operation, directory):
         if not baseline:
             baseline.update(before)
         config=configuration(directory,current['manifest'],cas_retired=True,job_app_origins=candidate)
+        if route_attempt is not None:
+            rendered = json.loads(config.read_text())
+            origins_env = rendered['accessories']['executor']['env']['clear']['EXECUTOR_URL_ALLOW_HTTP_ORIGINS']
+            if remote('job-app-origins-compatible', json.loads(origins_env)) != {'compatible': True}:
+                raise ValueError('Unrelated Executor origins would change')
+            smoke(None)
+        return config, expected
+
+    def reboot(candidate):
+        config, expected = executor_render(candidate)
         kamal(config,'reboot','executor')
         remote('wait',{'owner':'kamal','service':'executor'})
         after=remote('executor-snapshot-without-cas')
@@ -1864,9 +1885,11 @@ def job_apps_workflow(operation, directory):
             raise ValueError('Unrelated control plane identity or runtime changed')
         smoke(None)
 
-    attempt=os.environ.get('GITHUB_RUN_ID','')+':'+os.environ.get('GITHUB_RUN_ATTEMPT','')
+    attempt=route_attempt or os.environ.get('GITHUB_RUN_ID','')+':'+os.environ.get('GITHUB_RUN_ATTEMPT','')
 
     def vm(phase, request):
+        if route_attempt is not None and phase=='check':
+            executor_render(origins)
         payload={'phase':phase,'generation':request['generation'],'attempt':attempt}
         result=remote('job-app-runtime',payload)
         if result.get('status')!='ready':
@@ -1882,7 +1905,12 @@ def job_apps_workflow(operation, directory):
             return remote('job-app-runtime',payload)
         return result
 
-    return {**operate(operation,lock_manifest,pi=pi,vm=vm),'github_owner_approval_rule':env_review}
+    if route_attempt is not None:
+        from job_app_release import operate_routes
+        generation = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+        return operate_routes(operation, generation, attempt, pi=pi, vm=vm)
+    return {**operate(operation,lock_manifest,pi=pi,vm=vm),
+            'github_owner_approval_rule':env_review}
 
 def execute(args):
     memoryd_writer = getattr(args,'approve_memoryd_writer',False)
@@ -1931,6 +1959,17 @@ def execute(args):
             with memoryd_rollout_recovery_lock(rollout_id), tempfile.TemporaryDirectory(prefix='mcp-kamal-rollout-recovery-') as directory:
                 return recover_memoryd_rollout(args.operation,rollout_id,directory)
     with lock(), tempfile.TemporaryDirectory(prefix='mcp-kamal-') as directory:
+        if args.operation in JOB_ROUTE_OPERATIONS:
+            if args.local or not private_job_route_dispatch(os.environ):
+                raise ValueError('Job routes require the exact private workflow')
+            if json.loads((ROOT/'config/deploy-images.json').read_text())['images']['executor'] != PINNED_WORKING_EXECUTOR:
+                raise ValueError('Job routes require the checked-in beta.12 pin')
+            recovery = args.operation.endswith('-recover')
+            attempt = (args.job_route_recover_attempt if recovery else
+                       os.environ.get('GITHUB_RUN_ID','')+':'+os.environ.get('GITHUB_RUN_ATTEMPT',''))
+            if not re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', attempt or ''):
+                raise ValueError('Exact Job App route attempt required')
+            return job_apps_workflow('recover' if recovery else 'deploy',directory,route_attempt=attempt)
         if args.operation == 'job-app-route-check':
             from job_app_route_probe import check_source
             return {'check_only':True,'runner':check_source(),'executor_vm':remote('job-app-route-check')}
@@ -2193,7 +2232,8 @@ def execute(args):
 
 
 def main():
-    p=argparse.ArgumentParser();p.add_argument('operation',choices=('job-app-route-check','job-app-preflight','executor-preflight','executor-redeploy-pinned','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-scope-rebind-check','devsy-scope-rebind','preflight','status','native-reconcile','memoryd','memoryd-upgrade','memoryd-transfer','memoryd-network','memoryd-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','adopt','cas','deploy','rollback','devsy-check','devsy-apply','devsy-rollback','devsy-tap-reconcile-check','devsy-tap-reconcile','devsy-tap-rollback-check','devsy-tap-rollback'));p.add_argument('--approve-bridge-kubectl-path',action='store_true');p.add_argument('--approve-scope-binding-rebind',action='store_true');p.add_argument('--approve-full-stack',action='store_true');p.add_argument('--approve-host-devsy-apply',action='store_true');p.add_argument('--approve-host-devsy-rollback',action='store_true');p.add_argument('--approve-host-tap-reconciliation',action='store_true');p.add_argument('--approve-host-tap-rollback',action='store_true');p.add_argument('--tap-reconciliation-run-id',default=os.environ.get('TAP_RECONCILIATION_RUN_ID'));p.add_argument('--tap-reconciliation-run-attempt',default=os.environ.get('TAP_RECONCILIATION_RUN_ATTEMPT'));p.add_argument('--instance-profile',help='Absolute path to an owned mode-0600 private instance profile');p.add_argument('--native-target',default=os.environ.get('NATIVE_TARGET'));p.add_argument('--native-cwd',default=os.environ.get('NATIVE_CWD'));p.add_argument('--native-thread-id',default=os.environ.get('NATIVE_THREAD_ID'));p.add_argument('--local',action='store_true',help='Approved Pi break-glass, or bin/kamal with explicit private local config')
+    p=argparse.ArgumentParser();p.add_argument('operation',choices=(*JOB_ROUTE_OPERATIONS,'job-app-route-check','job-app-preflight','executor-preflight','executor-redeploy-pinned','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-scope-rebind-check','devsy-scope-rebind','preflight','status','native-reconcile','memoryd','memoryd-upgrade','memoryd-transfer','memoryd-network','memoryd-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','adopt','cas','deploy','rollback','devsy-check','devsy-apply','devsy-rollback','devsy-tap-reconcile-check','devsy-tap-reconcile','devsy-tap-rollback-check','devsy-tap-rollback'));p.add_argument('--approve-bridge-kubectl-path',action='store_true');p.add_argument('--approve-scope-binding-rebind',action='store_true');p.add_argument('--approve-full-stack',action='store_true');p.add_argument('--approve-host-devsy-apply',action='store_true');p.add_argument('--approve-host-devsy-rollback',action='store_true');p.add_argument('--approve-host-tap-reconciliation',action='store_true');p.add_argument('--approve-host-tap-rollback',action='store_true');p.add_argument('--tap-reconciliation-run-id',default=os.environ.get('TAP_RECONCILIATION_RUN_ID'));p.add_argument('--tap-reconciliation-run-attempt',default=os.environ.get('TAP_RECONCILIATION_RUN_ATTEMPT'));p.add_argument('--instance-profile',help='Absolute path to an owned mode-0600 private instance profile');p.add_argument('--native-target',default=os.environ.get('NATIVE_TARGET'));p.add_argument('--native-cwd',default=os.environ.get('NATIVE_CWD'));p.add_argument('--native-thread-id',default=os.environ.get('NATIVE_THREAD_ID'));p.add_argument('--local',action='store_true',help='Approved Pi break-glass, or bin/kamal with explicit private local config')
+    p.add_argument('--job-route-recover-attempt')
     p.add_argument('--approve-memoryd-writer',action='store_true')
     p.add_argument('--confirm-import-quiescent',action='store_true')
     p.add_argument('--approve-legacy-abandon',action='store_true')

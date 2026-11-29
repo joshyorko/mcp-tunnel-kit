@@ -69,6 +69,33 @@ def verify_bridges(plans, configs):
     return True
 
 
+def render_units(plans, template, *, python, release_script):
+    """Render the two fixed user units using reviewed absolute private paths."""
+    if set(plans) != set(VM_UNIT):
+        raise ValueError("Unexpected job bridge unit inventory")
+    release_script = _path(release_script)
+    python = _path(python)
+    rendered = {}
+    for app, unit in VM_UNIT.items():
+        if plans[app]["unit"] != unit:
+            raise ValueError("Unexpected job bridge unit")
+        config = _path(plans[app]["config"])
+        substitutions = {
+            "@APP@": app,
+            "@APP_DIR@": str(PurePosixPath(release_script).parent),
+            "@PYTHON@": python,
+            "@RELEASE_SCRIPT@": release_script,
+            "@APP_CONFIG@": config,
+        }
+        contents = template
+        for key, value in substitutions.items():
+            if key not in contents:
+                raise ValueError("Incomplete job bridge unit template")
+            contents = contents.replace(key, value)
+        rendered[unit] = contents
+    return rendered
+
+
 def runtime_action(phase, generation, *, attempt, plans, inspect_units, start, stop, read_record, write_record):
     """Reconcile only two approved units, keeping a durable pre-change journal."""
     if not isinstance(generation, str) or not re.fullmatch(r"[0-9a-f]{40}", generation):

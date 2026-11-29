@@ -1126,6 +1126,82 @@ def _blocked(reason):
     return {"status": "blocked", "reason": reason if reason in STATIC_REASONS else "operation_failed"}
 
 
+def operate_routes(request, policy, backend, prior, persist):
+    """Manage only journal-owned Serve ports, with no workload access."""
+    from job_app_tailnet import ROUTES, readiness, reconcile
+
+    if set(request) != {"operation", "generation", "attempt", "route_only"} or request["route_only"] is not True:
+        raise ValueError("invalid_request_fields")
+    phase, generation = request["operation"], request["generation"]
+    if not isinstance(generation, str) or not GENERATION_RE.fullmatch(generation):
+        raise ValueError("invalid_generation")
+    attempt = request["attempt"]
+    if not isinstance(attempt, str) or not re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", attempt):
+        raise ValueError("invalid_request_fields")
+    owned = []
+    if prior is not None:
+        if (not isinstance(prior, dict) or set(prior) != {"generation", "attempt", "routes"}
+                or (prior["routes"] and (prior["generation"], prior["attempt"]) != (generation, attempt))):
+            raise ValueError("generation_mismatch")
+        owned = prior["routes"]
+
+    def save(routes):
+        persist({"generation": generation, "attempt": attempt, "routes": routes})
+
+    if phase == "rollback":
+        if not isinstance(owned, list) or len(set(owned)) != len(owned) or not set(owned) <= ROUTES.keys():
+            raise ValueError("journal_invalid")
+        for name in reversed(owned.copy()):
+            port, local = ROUTES[name]
+            mapping = backend.serve_status().get("TCP", {}).get(str(port))
+            if mapping is not None:
+                if mapping != {"TCPForward": f"127.0.0.1:{local}"}:
+                    raise ValueError("journal_invalid")
+                backend.set_route(name, enabled=False)
+                if str(port) in backend.serve_status().get("TCP", {}):
+                    raise ValueError("rollback_unavailable")
+            owned.remove(name)
+            save(owned.copy())
+        return
+    if phase not in {"check", "apply", "verify", "commit"}:
+        raise ValueError("unsupported_operation")
+    gate = {"vm_allowed": True, "other_source_allowed": False}
+    if backend.admission(**{name:policy[name] for name in ("pi_ip", "vm_ip", "pi_ipv6", "vm_ipv6")}) != dict.fromkeys(ROUTES, gate):
+        raise ValueError("tailnet_policy_unverified")
+    legacy_policy = {name: value for name, value in policy.items() if name not in {"pi_ipv6", "vm_ipv6"}}
+    state = readiness(backend.status(), backend.serve_status(), legacy_policy, owned)
+    if phase == "apply":
+        reconcile(backend, legacy_policy, owned, save)
+    elif phase in {"verify", "commit"} and not all(state.values()):
+        raise ValueError("health_check_failed")
+
+
+def route_only_request(request):
+    """Use a distinct journal; the existing application transaction stays closed."""
+    from job_app_tailnet import Tailscale, validate_policy
+
+    if os.uname().nodename != "pi5-02":
+        raise ValueError("host_not_provisioned")
+    policy = _secure_json(PROFILE.with_name("reviewed-route-policy.json"), max_bytes=8192)
+    if not isinstance(policy, dict) or not {"pi_ipv6", "vm_ipv6"} <= policy.keys():
+        raise ValueError("tailnet_policy_unverified")
+    validate_policy({name: value for name, value in policy.items() if name not in {"pi_ipv6", "vm_ipv6"}})
+    route_journal = JOURNAL.with_name("route-only.json")
+    info = JOURNAL.parent.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+        raise ValueError("host_not_provisioned")
+    lock = os.open(JOURNAL.with_suffix(".lock"), os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            prior = _secure_json(route_journal, max_bytes=8192)
+        except FileNotFoundError:
+            prior = None
+        operate_routes(request, policy, Tailscale(), prior, lambda row: _atomic_json(route_journal, row))
+    finally:
+        os.close(lock)
+
+
 def main(stdin=None, stdout=None):
     """Root-only forced-command entry. No command-line input is interpreted."""
     stdin = stdin or sys.stdin.buffer
@@ -1134,7 +1210,15 @@ def main(stdin=None, stdout=None):
     try:
         if os.geteuid() != 0:
             raise ValueError("host_not_provisioned")
-        request = validate_request(stdin.read(MAX_REQUEST_BYTES + 1))
+        payload = stdin.read(MAX_REQUEST_BYTES + 1)
+        if len(payload) > MAX_REQUEST_BYTES:
+            raise ValueError("invalid_request_size")
+        envelope = json.loads(payload, object_pairs_hook=_unique_object)
+        if isinstance(envelope, dict) and envelope.get("route_only") is True:
+            route_only_request(envelope)
+            stdout.write('{"status":"ready"}\n')
+            return 0
+        request = validate_request(payload)
         if request["operation"] not in {"check", "verify"}:
             raise ValueError("mutation_not_enabled")
         if "images" in request:
