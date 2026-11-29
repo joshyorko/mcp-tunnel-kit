@@ -477,3 +477,17 @@ def test_memoryd_writer_opt_in_only_mounts_fixed_secret_file_path():
     assert bridge['volumes'].pop() == mount
     assert bridge['env']['clear'].pop('CODEX_MEMORYD_MCP_WRITE_TOKEN_FILE') == '/run/secrets/memoryd-mcp-write-token'
     assert enabled == baseline
+
+
+def test_job_loopback_origins_require_explicit_mode_and_exact_ports():
+    selected = {"tracker": "http://127.0.0.1:8091", "easy_apply": "http://127.0.0.1:8092"}
+    gateway = profile()["network"]["gateway"]
+    with pytest.raises(ValueError):
+        kamal_model.validate_job_app_origins(gateway, selected)
+    assert kamal_model.validate_job_app_origins(
+        gateway, selected, executor_loopback=True
+    ) == list(selected.values())
+    with pytest.raises(ValueError):
+        kamal_model.validate_job_app_origins(
+            gateway, {**selected, "easy_apply": f"http://{gateway}:8092"}, executor_loopback=True
+        )

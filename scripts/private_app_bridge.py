@@ -16,6 +16,18 @@ from aiohttp import ClientError, ClientSession, ClientTimeout, DummyCookieJar, w
 from yarl import URL
 
 LIMIT = 2 * 1024 * 1024
+JOB_APP_ROUTES = {
+    (8091, 18091, '/mcp/private-read'): '127.0.0.1:3332',
+    (8092, 18092, '/mcp'): '127.0.0.1:8080',
+}
+TAILNET = ipaddress.ip_network('100.64.0.0/10')
+EASY_APPLY_STATUS_READS = frozenset({'public_search_status', 'public_search_results'})
+EXECUTOR_LOOPBACK = ipaddress.IPv4Network('127.0.0.1/32')
+
+
+def valid_token(token):
+    return (isinstance(token, str) and len(token) >= 32 and token.isascii()
+            and not any(c.isspace() for c in token))
 
 
 def listener_policy(subnet, gateway, port):
@@ -46,7 +58,13 @@ def private_file(path):
         return data.decode()
 
 
-def private_endpoint(endpoint):
+def job_app_host(url, listen_port):
+    if url.scheme == 'http' and ipaddress.ip_address(url.host) in TAILNET:
+        return JOB_APP_ROUTES.get((listen_port, url.port, url.raw_path))
+    return None
+
+
+def private_endpoint(endpoint, *, listen_port=None):
     url = URL(endpoint)
     try:
         address = ipaddress.ip_address(url.host)
@@ -54,30 +72,46 @@ def private_endpoint(endpoint):
         raise ValueError('A fixed private IP endpoint is required') from None
     networks = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10')
     if (url.scheme not in {'http', 'https'} or url.user is not None
-            or url.query_string or url.fragment or url.path != '/mcp'
+            or url.query_string or url.fragment
+            or (url.raw_path != '/mcp' and (
+                job_app_host(url, listen_port) is None
+                or endpoint != f'http://{url.host}:{url.port}{url.raw_path}'
+            ))
             or not any(address in ipaddress.ip_network(net) for net in networks)):
         raise ValueError('A fixed private /mcp endpoint is required')
     return url
 
 
 def create_app(endpoint, inbound_token, upstream_token, read_tools, *, subnet, gateway, port,
-               upstream_token_file=None):
+               upstream_token_file=None, executor_loopback=False):
     """Create one app; tokens are operator supplied, never read from requests.
 
-    Use a distinct instance and credential pair for each upstream app. The owner
-    must verify read scope and live trust before supplying either credential.
+    The default mode uses two distinct credentials. The Executor loopback mode
+    requires an exclusive container network namespace and retains backend auth.
     """
-    destination = private_endpoint(endpoint)
-    network, gateway, port = listener_policy(subnet, gateway, port)
+    destination = private_endpoint(endpoint, listen_port=port)
+    upstream_host = job_app_host(destination, port)
     if not isinstance(read_tools, (list, tuple)):
         raise ValueError('An explicit read tool allowlist is required')
+    if executor_loopback:
+        from job_app_executor import APP_CONTRACTS, loopback_catalog
+
+        scopes = {spec['port']: loopback_catalog(app) for app, spec in APP_CONTRACTS.items()}
+        if ((subnet, gateway) != (str(EXECUTOR_LOOPBACK), '127.0.0.1')
+                or inbound_token is not None or upstream_host is None
+                or tuple(read_tools) != scopes.get(port)):
+            raise ValueError('Executor loopback requires a fixed job route and tool catalog')
+        network = EXECUTOR_LOOPBACK
+    else:
+        network, gateway, port = listener_policy(subnet, gateway, port)
+        if (not valid_token(inbound_token) or not valid_token(upstream_token)
+                or hmac.compare_digest(inbound_token, upstream_token)):
+            raise ValueError('Separate bridge credentials are required')
+    if any(not isinstance(name, str) or not name for name in read_tools):
+        raise ValueError('Invalid read tool name')
     tools = frozenset(read_tools)
-    if (not tools or any(not isinstance(name, str) or not name for name in tools)
-            or any(not isinstance(token, str) or len(token) < 32
-                   or not token.isascii() or any(c.isspace() for c in token)
-                   for token in (inbound_token, upstream_token))
-            or hmac.compare_digest(inbound_token, upstream_token)):
-        raise ValueError('Separate credentials and an explicit read tool allowlist are required')
+    if (not tools or not valid_token(upstream_token)):
+        raise ValueError('A backend credential and an explicit read tool allowlist are required')
     @web.middleware
     async def boundary(request, handler):
         peer = request.transport.get_extra_info('peername') if request.transport else None
@@ -110,9 +144,12 @@ def create_app(endpoint, inbound_token, upstream_token, read_tools, *, subnet, g
             yield
 
     async def forward(request):
-        if (len(request.headers.getall('Authorization', [])) != 1
-                or not hmac.compare_digest(request.headers.get('Authorization', '').encode(),
-                                   ('Bearer ' + inbound_token).encode())):
+        authorization = request.headers.getall('Authorization', [])
+        if executor_loopback:
+            if authorization:
+                return web.json_response({'error': 'Unexpected authorization'}, status=403)
+        elif (len(authorization) != 1
+              or not hmac.compare_digest(authorization[0].encode(), ('Bearer ' + inbound_token).encode())):
             return web.json_response({'error': 'Unauthorized'}, status=401)
         # No browser origins, session forwarding, query destinations, or extra paths.
         if (request.query_string or request.headers.get('Origin') is not None
@@ -128,15 +165,17 @@ def create_app(endpoint, inbound_token, upstream_token, read_tools, *, subnet, g
             if method not in {'initialize', 'notifications/initialized', 'tools/list', 'tools/call', 'ping'}:
                 raise ValueError()
             if method == 'tools/call' and params.get('name') not in tools:
-                return web.json_response({'error': 'Tool outside read scope'}, status=403)
+                return web.json_response({'error': 'Tool outside the configured scope'}, status=403)
             # Atomic issuer replacement is consumed without retaining a stale token.
             token = (private_file(upstream_token_file).strip()
                      if upstream_token_file is not None else upstream_token)
-            if (len(token) < 32 or not token.isascii() or any(c.isspace() for c in token)
-                    or hmac.compare_digest(token, inbound_token)):
+            if not valid_token(token) or (inbound_token is not None and hmac.compare_digest(token, inbound_token)):
                 raise ValueError()
             headers = {'Authorization': 'Bearer ' + token,
                        'Accept': 'application/json, text/event-stream'}
+            if upstream_host is not None:
+                # TCP Serve leaves HTTP untouched; each app requires its own loopback Host.
+                headers['Host'] = upstream_host
             protocol = request.headers.get('MCP-Protocol-Version')
             if protocol:
                 headers['MCP-Protocol-Version'] = protocol
@@ -161,7 +200,20 @@ def create_app(endpoint, inbound_token, upstream_token, read_tools, *, subnet, g
                     catalog = result['result'].get('tools')
                     if not isinstance(catalog, list) or any(not isinstance(t, dict) for t in catalog):
                         raise ValueError()
-                    result['result']['tools'] = [t for t in catalog if t.get('name') in tools]
+                    catalog = [t for t in catalog if t.get('name') in tools]
+                    if upstream_host == '127.0.0.1:8080':
+                        # The pinned Actions package marks these two actions nonconsequential.
+                        # Its MCP catalog may omit hints. Reject any explicit contradiction.
+                        for tool in catalog:
+                            if tool['name'] not in EASY_APPLY_STATUS_READS:
+                                continue
+                            hints = tool.setdefault('annotations', {})
+                            if (not isinstance(hints, dict)
+                                    or hints.get('readOnlyHint', True) is not True
+                                    or hints.get('destructiveHint', False) is not False):
+                                raise ValueError()
+                            hints.update(readOnlyHint=True, destructiveHint=False)
+                    result['result']['tools'] = catalog
                 return web.json_response(result, headers={'Cache-Control': 'no-store'})
         except (ValueError, TypeError, OSError, ClientError, TimeoutError):
             return web.json_response({'error': 'Private MCP request failed; details omitted'}, status=502)
@@ -176,15 +228,26 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', required=True, help='Existing owner-private JSON configuration path')
+    parser.add_argument('--executor-loopback', action='store_true',
+                        help='Run only in the reviewed Executor container network namespace')
     args = parser.parse_args()
     listener = None
     try:
         config = json.loads(private_file(args.config))
-        network, gateway, port = listener_policy(config['subnet'], config['gateway'], config['port'])
-        app = create_app(config['endpoint'], private_file(config['inbound_token_file']).strip(),
+        if args.executor_loopback and set(config) != {'port', 'endpoint', 'read_tools', 'upstream_token_file'}:
+            raise ValueError('Invalid Executor loopback configuration')
+        if args.executor_loopback:
+            subnet, gateway, port = str(EXECUTOR_LOOPBACK), '127.0.0.1', config['port']
+            inbound = None
+        else:
+            network, gateway, port = listener_policy(config['subnet'], config['gateway'], config['port'])
+            subnet = str(network)
+            inbound = private_file(config['inbound_token_file']).strip()
+        app = create_app(config['endpoint'], inbound,
                          private_file(config['upstream_token_file']).strip(), config['read_tools'],
-                         subnet=str(network), gateway=gateway, port=port,
-                         upstream_token_file=config['upstream_token_file'])
+                         subnet=subnet, gateway=gateway, port=port,
+                         upstream_token_file=config['upstream_token_file'],
+                         executor_loopback=args.executor_loopback)
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind((gateway, port))
         listener.listen(128)

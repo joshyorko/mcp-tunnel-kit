@@ -53,6 +53,7 @@ def test_generated_tracker_app_uses_its_own_bridge_secret_and_read_allowlist():
     assert 'name: "Job Hunt Tracker private bridge capability"' in source
     assert 'Authorization: "Bearer " + accounts.tracker.fields.token' in source
     assert "cache.forAccount(accounts.tracker)" in source
+    assert "account: accounts.tracker" in source
     for tool in APP_CONTRACTS["tracker"]["readonly_tools"]:
         assert json.dumps(tool) in source
     assert "JHT_MCP_READ_ONLY_TOKENS" not in source
@@ -66,6 +67,7 @@ def test_generated_easy_apply_app_uses_distinct_bridge_secret_and_read_only_allo
     assert 'name: "LinkedIn Easy Apply private bridge capability"' in source
     assert 'Authorization: "Bearer " + accounts.easyApply.fields.token' in source
     assert "cache.forAccount(accounts.easyApply)" in source
+    assert "account: accounts.easyApply" in source
     for tool in APP_CONTRACTS["easy_apply"]["readonly_tools"]:
         assert json.dumps(tool) in source
     readonly = source.split("const readonlyTools = new Set(", 1)[1].split(")", 1)[0]
@@ -571,3 +573,19 @@ def test_stage_connections_is_opt_in_and_keeps_links_and_bindings_private(monkey
     assert "acc_" not in json.dumps(result)
     assert registration.validate_bindings(read()["bindings"], "172.30.86.1") is None
     assert len(rows) == 2
+
+
+def test_loopback_sources_have_no_accounts_and_fixed_catalogs():
+    from job_app_executor import loopback_app_source, loopback_catalog
+
+    assert len(loopback_catalog("tracker")) == 7
+    easy = set(loopback_catalog("easy_apply"))
+    assert len(easy) == 36
+    assert {"batch_apply_by_run_id", "public_search_status", "canvas_create"} <= easy
+    for app, port in (("tracker", 8091), ("easy_apply", 8092)):
+        source = loopback_app_source(app)
+        assert f"http://127.0.0.1:{port}/mcp" in source
+        assert "accounts: {}" in source
+        assert "defineProvider" not in source
+        assert "Authorization" not in source
+    assert "reads.has(name) ? never() : always()" in loopback_app_source("easy_apply")

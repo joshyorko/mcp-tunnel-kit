@@ -43,17 +43,24 @@ def _reserved(owned):
     return set(owned)
 
 
+def _verify_nodes(node, pi_ip, vm_ip):
+    if not _tail_ip(pi_ip) or not _tail_ip(vm_ip) or pi_ip == vm_ip:
+        raise ValueError("job_app_tailnet_invalid_addresses")
+    ips = _mapping(node, "Self").get("TailscaleIPs")
+    if node.get("BackendState") != "Running" or not isinstance(ips, list) or pi_ip not in ips:
+        raise ValueError("job_app_tailnet_self_unverified")
+    if not any(isinstance(peer, dict) and isinstance(peer.get("TailscaleIPs"), list)
+               and vm_ip in peer["TailscaleIPs"]
+               for peer in _mapping(node, "Peer").values()):
+        raise ValueError("job_app_tailnet_vm_unverified")
+    return ips
+
+
 def readiness(node, serve, policy, owned=()):
     """Return known local route state; never claim authenticated reachability."""
     validate_policy(policy)
     reserved = _reserved(owned)
-    ips = _mapping(node, "Self").get("TailscaleIPs")
-    if node.get("BackendState") != "Running" or not isinstance(ips, list) or policy["pi_ip"] not in ips:
-        raise ValueError("job_app_tailnet_self_unverified")
-    if not any(isinstance(peer, dict) and isinstance(peer.get("TailscaleIPs"), list)
-               and policy["vm_ip"] in peer["TailscaleIPs"]
-               for peer in _mapping(node, "Peer").values()):
-        raise ValueError("job_app_tailnet_vm_unverified")
+    _verify_nodes(node, policy["pi_ip"], policy["vm_ip"])
     tcp = _mapping(serve, "TCP")
     if any(value is not False for value in _mapping(serve, "AllowFunnel").values()):
         raise ValueError("job_app_tailnet_funnel_present")
@@ -68,6 +75,54 @@ def readiness(node, serve, policy, owned=()):
         if active[name] and (name not in reserved or tcp[port] != {"TCPForward": f"127.0.0.1:{local}"}):
             raise ValueError("job_app_tailnet_listener_collision")
     return active
+
+
+def admission(node, netmap, *, pi_ip, vm_ip, pi_ipv6=None, vm_ipv6=None):
+    """Check current inbound TCP matches without emitting identities or policy."""
+    own = {ipaddress.ip_address(addr) for addr in _verify_nodes(node, pi_ip, vm_ip)}
+    if netmap.get("Cached") is not False:
+        raise ValueError("job_app_tailnet_filter_stale")
+    vm = ipaddress.ip_address(vm_ip)
+    pi = ipaddress.ip_address(pi_ip)
+    vm_by_family = {4: vm}
+    pi_by_family = {4: pi}
+    if pi_ipv6 is not None or vm_ipv6 is not None:
+        pi6, vm6 = ipaddress.IPv6Address(pi_ipv6), ipaddress.IPv6Address(vm_ipv6)
+        prefix = ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+        if (pi6 == vm6 or pi6 not in prefix or vm6 not in prefix or pi6 not in own
+                or not any({vm_ip, str(vm6)} <= set(peer.get("TailscaleIPs") or [])
+                           for peer in _mapping(node, "Peer").values())):
+            raise ValueError("job_app_tailnet_ipv6_identity_unverified")
+        vm_by_family[6], pi_by_family[6] = vm6, pi6
+    allowed = {name: set() for name in ROUTES}
+    evidence = {name: {"vm_allowed": False, "other_source_allowed": False} for name in ROUTES}
+    for rule in netmap["PacketFilter"]:
+        if 6 not in (rule["IPProto"] or []):
+            continue
+        sources = [ipaddress.ip_network(net) for net in (rule["Srcs"] or [])]
+        for dest in (rule["Dsts"] or []):
+            network = ipaddress.ip_network(dest["Net"])
+            ports = dest["Ports"]
+            for name, (port, _) in ROUTES.items():
+                if not (ports["First"] <= port <= ports["Last"]) or not any(
+                    addr in network for addr in own
+                ):
+                    continue
+                gate = evidence[name]
+                family = network.version
+                authorized = vm_by_family.get(family)
+                applicable = [source for source in sources if source.version == family]
+                if authorized is not None and pi_by_family[family] in network and any(
+                    authorized in source for source in applicable
+                ):
+                    allowed[name].add(family)
+                gate["other_source_allowed"] |= bool(rule["SrcCaps"]) or any(
+                    authorized is None or source != ipaddress.ip_network(authorized)
+                    for source in applicable
+                )
+    for name, gate in evidence.items():
+        gate["vm_allowed"] = allowed[name] == vm_by_family.keys()
+    return evidence
 
 
 def reconcile(backend, policy, owned, persist_owned, *, rollback=False):
@@ -117,6 +172,10 @@ class Tailscale:
         config = self._run("serve", "status", "--json", json_output=True)
         # A successful JSON status response may serialize a nil Serve config.
         return {} if config is None else config
+
+    def admission(self, **selectors):
+        return admission(self.status(), self._run("debug", "netmap", json_output=True),
+                         **selectors)
 
     def set_route(self, name, *, enabled):
         if name not in ROUTES or type(enabled) is not bool:

@@ -21,9 +21,10 @@ This repo owns the release pin and coordinated deployment.
    denied, the effective policy has no broader allow, and there is no Funnel.
    The VM adapters on their fixed Docker gateway ports enforce distinct bearer
    credentials and narrow tool catalogs. No new network tunnel or public ingress.
-5. Reuse the filtered private bridge from #79/#80. Tracker keeps the original
-   authentication path and uses a short-lived read-only app credential on the
-   new path. The Easy Apply upstream key is separate. Only each bridge's own
+5. Reuse the filtered private bridge from #79/#80. Tracker uses the dedicated
+   file-backed read credential on `/mcp/private-read` with Host
+   `127.0.0.1:3332`. Easy Apply uses its own upstream key on `/mcp` with
+   Host `127.0.0.1:8080`. Only each bridge's own
    inbound token goes into its Executor provider account. Keep all credentials
    out of Git, logs and deployment receipts.
 6. Render the two approved origins from the real Kamal generator. On any
@@ -37,6 +38,54 @@ This repo owns the release pin and coordinated deployment.
    state. Keep failed journals for controlled recovery. A recovery with
    absent containers must first prove existing state; recovery is not a
    volume restore or a database rewrite.
+
+For already-accepted apps, keep the Pi lifecycle in check-only mode while
+qualifying the routes. The paired app deploy is a workload switch and cannot
+be used as a route-only activation. Before enabling either Serve listener,
+verify the effective tailnet policy allows only the Executor VM to reach
+Pi 5-02 TCP 18091 and 18092. The reviewed policy must test both the VM allow
+and an unrelated peer's denial, including any existing wildcard grants.
+For Executor use the two fixed Kamal origins and separate secure account
+connections. On the phone, use the existing ChatGPT Executor connection and
+the two app namespaces: `job-hunt-tracker` for opportunity reads and
+`linkedin-easy-apply` for status and results of a known request key.
+
+### Route-only admission and recovery
+
+1. On the existing tailnet, validate the complete proposed policy with a
+   TCP grant from the Executor VM's exact tailnet IPv4 address to Pi 5-02's
+   exact tailnet IPv4 address, limited to ports 18091 and 18092. Require
+   allow for that source and deny for unrelated peers. Grants are additive.
+   If an existing rule overlaps the two ports for any other source, stop
+   for owner review. Leave that rule and both listeners untouched.
+2. Read back the effective Pi filter using
+   `Tailscale.admission(pi_ip=pi_ip, vm_ip=vm_ip)` with the pinned addresses.
+   Reject missing or cached filter state, or any port whose result is
+   different from `vm_allowed: true, other_source_allowed: false`. Keep the
+   validated policy revision in the existing private deployment record.
+   A successful filter check is a prerequisite for Serve, not a live TCP
+   test. Once enabled, check both ports from the VM and an unrelated peer
+   before supplying upstream credentials to the VM bridge.
+3. Keep the Pi application lifecycle and journal out of route activation.
+   Under the existing deployment locks, record the exact prior Serve
+   mappings, bridge unit states and Kamal origin state. Reserve only the
+   two free Serve ports. Use the reviewed bridge config with distinct
+   inbound and upstream capabilities, and verify missing auth, cross-app
+   auth, and an out-of-scope method are rejected. Preserve unrelated units
+   and origins.
+4. Use `prepare_registration` to record the two exact Executor sources and
+   provider identities, and `stage_account_connections` for separate
+   owner-only secure connections. Submit each bridge's inbound capability
+   only to its own verified Executor connection. Require private binding
+   receipts before enabling use in the phone workflow. Run
+   `verify_executor` for discovery and the safe reads in step 7.
+5. On failure, withdraw only this attempt's two owned Serve mappings
+   first so the Pi endpoints cannot be reached. Restore the previous
+   bridge states and exact Kamal origins, then verify the unchanged
+   control-plane identity. If an Executor source or connection operation
+   has an unknown result, retain its private pending intent and read
+   back the inventory before any repeat attempt. Keep the live app
+   containers, prior app rollback targets, and Pi 4 untouched.
 
 Before live use, verify the existing GitHub environment restriction and owner
 review setting. Provision trusted runner SSH files, approved private package
@@ -97,3 +146,40 @@ controller in this draft. Tailnet intent and its fixtures are not evidence of
 live access policy. Do not set an approval flag or expose a deploy/recover
 button to bypass those interlocks. No operator should install these templates
 on the current hosts based on this draft alone.
+
+### Staging the route-only workflow
+
+`deploy/job-apps/job-app-route.workflow.yml.in` is the private caller
+template. Install it as `.github/workflows/job-app-route.yml` in the
+private deployment repository only after source review and pinning the
+reviewed public commit. Keep the public workload deployment commands
+disabled. The route-only request carries no app image or revision.
+
+Before dispatch, the existing fixed Pi forced-command deployment entry
+needs the reviewed modules and a root-owned `reviewed-route-policy.json`
+beside its profile. Supply this receipt only after the policy is saved,
+the complete policy diff is accepted, and the live filter passes. The
+route operation verifies admission again before apply and acceptance.
+On the VM, use `job_app_vm_runtime.plan` and `render_units` with the
+existing `bridge.service.in` template. Stage both user units inactive.
+Existing private credentials, configs and verified Executor account
+bindings are required and remain outside the source artifact.
+
+Recover with the same reviewed public commit and the exact original
+workflow run ID and attempt. Recovery uses only the recorded route,
+origin and bridge ownership and does not call the workload lifecycle.
+
+### Executor loopback candidate
+
+The opt-in loopback renderer and bridge keep both MCP ports inside Executor's
+container network namespace. Start the bridge only in that namespace. Do not
+publish either port or bind it to the VM gateway. Verify access from Executor
+and denial from a separate peer on both address families before migration.
+The existing route workflow still uses the account-backed contract.
+
+The loopback source uses no Executor app accounts. Easy Apply's catalog is
+pinned to the full deployed Actions tool set and retains Executor approval
+for consequential operations. Tracker's current private endpoint serves
+seven reads. Its full native catalog requires a backend identity authorized
+for the Rails write scopes. Both bridges still require their existing
+backend authentication and the live VM-only Pi admission check.

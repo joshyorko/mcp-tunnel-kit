@@ -4565,7 +4565,7 @@ def devsy_start():
 
 
 
-def _job_app_origins_enabled(gateway):
+def _job_app_live_origins():
     _,groups,_=inspect()
     selected=groups['kamal']['executor']
     if not selected or not selected['State']['Running']:
@@ -4576,10 +4576,22 @@ def _job_app_origins_enabled(gateway):
     if len(values)!=1:
         raise ValueError('Unexpected Executor origin inventory')
     origins=json.loads(values[0])
-    pair={f'http://{gateway}:8091',f'http://{gateway}:8092'}
-    if not isinstance(origins,list):
+    if not isinstance(origins,list) or not all(isinstance(value,str) for value in origins):
         raise ValueError('Unexpected Executor origin inventory')
-    intersection=pair.intersection(origins)
+    return origins
+
+
+def _job_app_origins_compatible(candidate, gateway):
+    pair = {f'http://{gateway}:8091', f'http://{gateway}:8092'}
+    if not isinstance(candidate,list) or not all(isinstance(value,str) for value in candidate):
+        raise ValueError('Invalid rendered origin inventory')
+    return ([value for value in _job_app_live_origins() if value not in pair] ==
+            [value for value in candidate if value not in pair])
+
+
+def _job_app_origins_enabled(gateway):
+    pair={f'http://{gateway}:8091',f'http://{gateway}:8092'}
+    intersection=pair.intersection(_job_app_live_origins())
     if intersection and intersection!=pair:
         raise ValueError('Partial job app origins require reconciliation')
     return intersection==pair
@@ -4591,7 +4603,7 @@ def job_app_origin_policy():
     if not receipt.exists() and not receipt.is_symlink():
         return {'enabled':False}
     row=json.loads(private(receipt))
-    if (not isinstance(row,dict) or set(row)!={'generation','attempt','before','phase'}
+    if (not isinstance(row,dict) or not {'generation','attempt','before','phase'} <= set(row) <= {'generation','attempt','before','phase','executor_baseline','http_origins'}
             or row['phase'] not in {'accepted','rolled-back'}
             or type(row['before']) is not bool
             or not re.fullmatch(r'[0-9a-f]{40}',str(row['generation']))):
@@ -4606,9 +4618,11 @@ def job_app_runtime(data):
     import job_app_vm_runtime as job
     import urllib.error
 
-    if not isinstance(data,dict) or set(data)!={'phase','generation','attempt'}:
+    if not isinstance(data,dict) or set(data) not in ({'phase','generation','attempt'}, {'phase','generation','attempt','rollback_verified'}):
         raise ValueError('Invalid job app runtime request')
     phase,generation,attempt=data['phase'],data['generation'],data['attempt']
+    if 'rollback_verified' in data and (phase!='rollback' or data['rollback_verified'] is not True):
+        raise ValueError('Invalid job app rollback confirmation')
     if (phase not in ('check','apply','verify','commit','rollback')
             or not isinstance(attempt,str) or not re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*',attempt)):
         raise ValueError('Invalid job app runtime phase')
@@ -4668,19 +4682,28 @@ def job_app_runtime(data):
     accepted.validate_bindings(binding,gateway)
     journal=root/'runtime.json'
     origins_receipt=root/'origins.json'
-    enabled=_job_app_origins_enabled(gateway)
     prior=json.loads(private(origins_receipt)) if origins_receipt.exists() else None
-    if prior is not None and (not isinstance(prior,dict) or set(prior)!={'generation','attempt','before','phase'}
+    if prior is not None and (not isinstance(prior,dict) or not {'generation','attempt','before','phase'} <= set(prior) <= {'generation','attempt','before','phase','executor_baseline','http_origins'}
                               or type(prior['before']) is not bool
                               or prior['phase'] not in {'pending','accepted','rolled-back'}
                               or not re.fullmatch(r'[0-9a-f]{40}',str(prior['generation']))):
         raise ValueError('Invalid Executor job origin receipt')
     if prior and prior['phase']=='pending' and prior['generation']!=generation:
         raise ValueError('An Executor job origin generation remains pending')
+    if (phase=='rollback' and prior and prior['phase']!='rolled-back'
+            and (prior['generation'],prior['attempt'])!=(generation,attempt)):
+        raise ValueError('Executor job origin rollback requires its original generation and attempt')
+    if phase == 'rollback' and (not prior or prior['phase']=='rolled-back'):
+        return {'status':'ready'}
+    if phase == 'rollback' and not data.get('rollback_verified'):
+        enabled = None
+    else:
+        enabled = _job_app_origins_enabled(gateway)
     if phase=='apply':
         if (not prior or prior['generation']!=generation or prior['phase']=='rolled-back'
                 or prior['phase']=='accepted' and prior['attempt']!=attempt):
-            prior={'generation':generation,'attempt':attempt,'before':enabled,'phase':'pending'}
+            prior={'generation':generation,'attempt':attempt,'before':enabled,'phase':'pending',
+                   'executor_baseline':snapshot(cas_retired=True),'http_origins':_job_app_live_origins()}
             write(origins_receipt,prior)
         elif prior['phase']=='pending' and prior['attempt']!=attempt:
             prior={**prior,'attempt':attempt}
@@ -4706,8 +4729,13 @@ def job_app_runtime(data):
         write(origins_receipt,{**prior,'phase':'accepted'})
     if phase=='rollback' and prior and prior['generation']==generation and prior['attempt']==attempt:
         result['restore_origins_enabled']=prior['before']
-        if enabled==prior['before']:
+        if data.get('rollback_verified'):
+            if enabled != prior['before'] or _job_app_live_origins() != prior['http_origins']:
+                raise ValueError('Restored Executor origins differ from the recovery journal')
             write(origins_receipt,{**prior,'phase':'rolled-back'})
+        else:
+            result['recovery_baseline']=prior['executor_baseline']
+            result['recovery_origins']=prior['http_origins']
     return {**result,'origins_enabled':enabled}
 
 def invocation_profile(argv=None):
@@ -4741,7 +4769,7 @@ def main():
                         'devsy-tap-reconcile-plan','devsy-tap-reconcile',
                         'devsy-tap-rollback-plan','devsy-tap-rollback'):
         STORE.mkdir(mode=0o700,exist_ok=True)
-    data=json.load(sys.stdin) if action in ('job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
+    data=json.load(sys.stdin) if action in ('job-app-origins-exact','job-app-origins-compatible','job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
     if action == 'backup':
         raw = sys.stdin.read()
         data = json.loads(raw) if raw else {}
@@ -4791,6 +4819,8 @@ def main():
             },
         }
     elif action=='job-app-origin-policy':result=job_app_origin_policy()
+    elif action=='job-app-origins-exact':result={'compatible':_job_app_live_origins()==data}
+    elif action=='job-app-origins-compatible':result={'compatible':_job_app_origins_compatible(data,NETWORK['gateway'])}
     elif action=='job-app-runtime':
         try:result=job_app_runtime(data)
         except Exception:result={'status':'blocked','reason':'vm-job-app-runtime-unready'}

@@ -148,18 +148,21 @@ def _validate_profile(profile):
     return profile
 
 
-def validate_job_app_origins(gateway, origins):
-    """Accept only the two fixed app origins on this VM's private gateway.
+def validate_job_app_origins(gateway, origins, *, executor_loopback=False):
+    """Accept only the two app origins on the selected private transport.
 
     The renderer never accepts arbitrary destinations: the Pi-side route must
     already be provisioned separately, and these origins merely let Executor
     fetch the explicitly named private MCP services through that route.
     """
     if origins is None:
+        if executor_loopback:
+            _invalid()
         return []
     if not _keys(origins, set(_JOB_APP_ORIGIN_PORTS)):
         _invalid()
-    expected = {name: f"http://{gateway}:{port}"
+    host = "127.0.0.1" if executor_loopback else gateway
+    expected = {name: f"http://{host}:{port}"
                 for name, port in _JOB_APP_ORIGIN_PORTS.items()}
     if origins != expected:
         _invalid()
@@ -180,7 +183,7 @@ def _accessory(service, image, host, network, *, options=None, **values):
 
 def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
            cas_retired=False, job_app_origins=None, memoryd_writer=False,
-           memoryd_lifecycle_fixture=None):
+           job_app_executor_loopback=False, memoryd_lifecycle_fixture=None):
     """Return a Kamal config as JSON (valid YAML), with no secret contents."""
     profile = _validate_profile(profile)
     images = validate_manifest(manifest)
@@ -190,7 +193,8 @@ def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
     repo = profile["repo_dir"]
     network = profile["network"]["name"]
     gateway = profile["network"]["gateway"]
-    job_origins = validate_job_app_origins(gateway, job_app_origins)
+    job_origins = validate_job_app_origins(gateway, job_app_origins,
+                                           executor_loopback=job_app_executor_loopback)
     memoryd_image=_CODEX_MEMORYD_IMAGE
     memoryd_adapter=_memoryd_adapter_digest()
     memoryd_adapter_image=images['cas']
