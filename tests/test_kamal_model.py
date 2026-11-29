@@ -21,7 +21,7 @@ def manifest():
                 "revision": "a" * 40,
             },
             "executor": {
-                "repository": "ghcr.io/usefulsoftwareco/executor-selfhost:2.0.0-beta.79",
+                "repository": "ghcr.io/usefulsoftwareco/executor-selfhost:2.0.0-beta.12",
                 "digest": "sha256:" + "b" * 64,
             },
             "schema_proxy": {
