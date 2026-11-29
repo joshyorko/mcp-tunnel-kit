@@ -181,6 +181,34 @@ def _accessory(service, image, host, network, *, options=None, **values):
     return result
 
 
+def render_memoryd_cutover(profile, manifest, *, prior, release_image, adapter_sha256, migration_id):
+    """Render paired MemoryD-only Kamal configs from reviewed migration pins."""
+    if (
+        not _keys(prior, {"status", "backend_image", "adapter_image", "adapter_sha256"})
+        or not all(isinstance(value, str) for value in (migration_id, adapter_sha256, release_image))
+        or not re.fullmatch(r"[a-f0-9]{32}", migration_id)
+        or not re.fullmatch(r"[a-f0-9]{64}", adapter_sha256)
+        or not re.fullmatch(r"ghcr\.io/joshyorko/codex-memoryd@sha256:[a-f0-9]{64}", release_image)
+        or release_image == _CODEX_MEMORYD_IMAGE
+    ):
+        raise ValueError("Invalid MemoryD cutover pins")
+    config = json.loads(render(profile, manifest, memoryd_recovery=prior))
+    config["accessories"] = {
+        name: config["accessories"][name] for name in ("memoryd", "memoryd-mcp")
+    }
+    backend = config["accessories"]["memoryd"]
+    backend["volumes"] = [f"codex-memoryd-{migration_id}-rollback:/data"]
+    rollback = json.dumps(config, indent=2) + "\n"
+    backend["image"] = release_image
+    backend["volumes"] = [f"codex-memoryd-{migration_id}-candidate:/data"]
+    bridge = config["accessories"]["memoryd-mcp"]
+    bridge["volumes"] = [
+        f"{profile['state_dir']}/memoryd-adapter/{adapter_sha256}/codex_memoryd_mcp.py:"
+        "/opt/tunnel-kit/codex_memoryd_mcp.py:ro"
+    ]
+    return json.dumps(config, indent=2) + "\n", rollback
+
+
 def render(profile, manifest, *, allow_memoryd_mcp=True, memoryd_recovery=None,
            cas_retired=False, job_app_origins=None, memoryd_writer=False,
            job_app_executor_loopback=False, memoryd_lifecycle_fixture=None):
@@ -521,7 +549,13 @@ def main():
     try:
         request = json.load(sys.stdin)
         fixture_keys = {"profile", "manifest", "memoryd_lifecycle_fixture"}
-        if _keys(request, fixture_keys) or _keys(request, fixture_keys | {"memoryd_recovery"}):
+        if _keys(request, {"profile", "manifest", "memoryd_cutover"}):
+            pins = request["memoryd_cutover"]
+            if not _keys(pins, {"prior", "release_image", "adapter_sha256", "migration_id"}):
+                _invalid()
+            candidate, rollback = render_memoryd_cutover(request["profile"], request["manifest"], **pins)
+            json.dump({"candidate": json.loads(candidate), "rollback": json.loads(rollback)}, sys.stdout)
+        elif _keys(request, fixture_keys) or _keys(request, fixture_keys | {"memoryd_recovery"}):
             if request["memoryd_lifecycle_fixture"] is None:
                 _invalid()
             sys.stdout.write(render(
