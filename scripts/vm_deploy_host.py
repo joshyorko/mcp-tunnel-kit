@@ -4263,9 +4263,11 @@ def activation_cleanup(activation_id,attempted_services):
 
 
 def wait_service(owner,name):
+    container = ('mcp-control-plane-memoryd' if (owner,name)==('kamal','memoryd')
+                 else NAMES[owner][name])
     deadline=time.monotonic()+180
     while time.monotonic()<deadline:
-        r=json.loads(run(['docker','inspect',NAMES[owner][name]]))[0]
+        r=json.loads(run(['docker','inspect',container]))[0]
         if r['State'].get('Health',{}).get('Status')=='healthy': return
         time.sleep(3)
     raise ValueError('Managed service health deadline failed: '+name)

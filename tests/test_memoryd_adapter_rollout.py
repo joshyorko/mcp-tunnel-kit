@@ -421,3 +421,12 @@ def test_backend_runner_reboots_only_memoryd_after_fence_admits(tmp_path, monkey
     deploy.kamal_rollout_switch_backend(config, rollout_id, 'fixture', phase='candidate')
     assert calls == ['memoryd-rollout-backend-prepare', 'memoryd', 'wait',
                      'memoryd-rollout-backend-verify']
+
+
+def test_backend_health_wait_resolves_the_memoryd_accessory(monkeypatch):
+    def inspect(argv):
+        assert argv == ['docker', 'inspect', 'mcp-control-plane-memoryd']
+        return b'[{"State":{"Health":{"Status":"healthy"}}}]'
+
+    monkeypatch.setattr(host, 'run', inspect)
+    host.wait_service('kamal', 'memoryd')
