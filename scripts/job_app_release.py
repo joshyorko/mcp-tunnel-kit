@@ -120,11 +120,42 @@ def operate(operation, manifest, *, pi, vm):
             "checks": {"pi_live": True, "executor_live_acceptance": True}}
 
 
+def operate_routes(operation, generation, attempt, *, pi, vm):
+    """Compensate only the two route boundaries. Recover closes Pi routes first."""
+    context = {"generation": generation, "attempt": attempt}
+
+    def call(boundary, phase):
+        try:
+            return boundary(phase, context).get("status") == "ready"
+        except (OSError, ValueError, TimeoutError, RuntimeError, subprocess.SubprocessError):
+            return False
+
+    def recover():
+        pi_closed = call(pi, "rollback")
+        vm_restored = call(vm, "rollback")
+        return pi_closed and vm_restored
+
+    if operation == "recover":
+        return {"status": "rolled-back" if recover() else "recovery-required"}
+    if operation != "deploy":
+        raise ValueError("Unsupported route operation")
+    if not call(pi, "check") or not call(vm, "check"):
+        return {"status": "prerequisites-blocked"}
+    for boundary, phase in ((pi, "apply"), (vm, "apply"), (pi, "verify"), (vm, "verify"),
+                            (pi, "commit"), (vm, "commit")):
+        if not call(boundary, phase):
+            if phase == "commit":
+                return {"status": "recovery-required"}
+            return {"status": "rolled-back" if recover() else "recovery-required"}
+    return {"status": "accepted"}
+
+
 class ForcedSSH:
     """Single pinned target and forced command; no shell text crosses this boundary."""
-    def __init__(self, directory, *, run=subprocess.run):
+    def __init__(self, directory, *, run=subprocess.run, route_only=False):
         self.directory = Path(directory)
         self.run = run
+        self.route_only = route_only
 
     def _read(self, name):
         fd = os.open(self.directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -144,6 +175,8 @@ class ForcedSSH:
         if operation not in {"check", "apply", "verify", "commit", "rollback"}:
             raise ValueError("Unsupported Pi lifecycle operation")
         payload = dict(context, operation=operation)
+        if self.route_only:
+            payload["route_only"] = True
         if self.directory.is_symlink() or not self.directory.is_absolute():
             raise ValueError("Invalid Pi deployment directory")
         directory = self.directory.stat()

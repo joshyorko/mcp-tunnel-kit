@@ -1,0 +1,108 @@
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import job_app_pi_lifecycle
+import job_app_release
+import job_app_vm_runtime
+
+GENERATION = "a" * 40
+REQUEST = dict(route_only=True, generation=GENERATION, attempt="12:1")
+POLICY = dict(pi_ip="100.64.0.2", vm_ip="100.64.0.3", policy_sha256="b" * 64,
+              allow_from_vm_ports=[18091, 18092], other_peers_denied=True,
+              pi_ipv6="fd7a:115c:a1e0::2", vm_ipv6="fd7a:115c:a1e0::3")
+
+
+class Backend:
+    def __init__(self):
+        self.tcp = {"1234": {"TCPForward": "127.0.0.1:1234"}}
+        self.broad = True
+
+    def status(self):
+        return {"BackendState": "Running", "Self": {"TailscaleIPs": [POLICY["pi_ip"]]},
+                "Peer": {"vm": {"TailscaleIPs": [POLICY["vm_ip"]]}}}
+
+    def serve_status(self):
+        return {"TCP": dict(self.tcp)}
+
+    def admission(self, **_):
+        return dict.fromkeys(("tracker", "easy_apply"),
+                             {"vm_allowed": True, "other_source_allowed": self.broad})
+
+    def set_route(self, name, *, enabled):
+        port, local = {"tracker": (18091, 3332), "easy_apply": (18092, 8080)}[name]
+        if enabled:
+            self.tcp[str(port)] = {"TCPForward": f"127.0.0.1:{local}"}
+        else:
+            self.tcp.pop(str(port))
+
+
+def test_pi_refuses_broad_policy_and_recovery_never_opens_ports():
+    host = Backend()
+    journal = []
+    assert list(host.tcp) == ["1234"]
+    with pytest.raises(ValueError, match="tailnet_policy_unverified"):
+        job_app_pi_lifecycle.operate_routes(dict(REQUEST, operation="apply"), POLICY, host, None, journal.append)
+    assert journal == [] and list(host.tcp) == ["1234"]
+    host.broad = False
+    job_app_pi_lifecycle.operate_routes(dict(REQUEST, operation="apply"), POLICY, host, None, journal.append)
+    assert set(host.tcp) == {"1234", "18091", "18092"}
+    host.broad = True
+    with pytest.raises(ValueError, match="generation_mismatch"):
+        job_app_pi_lifecycle.operate_routes(dict(REQUEST, operation="rollback", attempt="13:1"),
+                                           POLICY, host, journal[-1], journal.append)
+    job_app_pi_lifecycle.operate_routes(dict(REQUEST, operation="rollback"),
+                                       POLICY, host, journal[-1], journal.append)
+    assert list(host.tcp) == ["1234"]
+    assert journal[-1]["routes"] == []
+
+
+def test_controller_compensates_routes_first_and_preserves_attempt():
+    seen = []
+
+    def boundary(name):
+        def call(phase, context):
+            assert context == {"generation": GENERATION, "attempt": "12:1"}
+            seen.append((name, phase))
+            return {"status": "blocked" if (name, phase) == ("vm", "verify") else "ready"}
+        return call
+
+    result = job_app_release.operate_routes("deploy", GENERATION, "12:1",
+                                            pi=boundary("pi"), vm=boundary("vm"))
+    assert result["status"] == "rolled-back"
+    assert seen[-2:] == [("pi", "rollback"), ("vm", "rollback")]
+
+
+def test_render_inactive_unit_artifacts_for_exact_apps():
+    plans = {app: {"unit": unit, "config": f"/private/{app}.json"}
+             for app, unit in job_app_vm_runtime.VM_UNIT.items()}
+    template = (Path(__file__).resolve().parents[1] / "deploy/job-apps/bridge.service.in").read_text()
+    units = job_app_vm_runtime.render_units(plans, template, python="/usr/bin/python3",
+                                           release_script="/reviewed/private_app_bridge.py")
+    assert set(units) == set(job_app_vm_runtime.VM_UNIT.values())
+    for app, unit in job_app_vm_runtime.VM_UNIT.items():
+        assert f"ExecStart=/usr/bin/python3 /reviewed/private_app_bridge.py --config /private/{app}.json" in units[unit]
+        assert "NoNewPrivileges=true" in units[unit]
+
+
+def test_running_executor_with_exact_origins_is_not_restored_until_smoke_passes():
+    import deploy_control_plane
+
+    state = {"identity": "known", "inventory": {
+        "executor": {"image": "beta12"}, "schema-proxy": {}, "tunnel": {},
+    }}
+    receipt = {"recovery_baseline": state, "recovery_origins": ["original"]}
+
+    def remote(action, data=None):
+        if action == "executor-snapshot-without-cas":
+            return state
+        assert (action, data) == ("job-app-origins-exact", ["original"])
+        return {"compatible": True}
+
+    def unhealthy(_):
+        raise RuntimeError("smoke failed")
+
+    assert not deploy_control_plane.route_executor_restored(receipt, remote, unhealthy)
+    assert deploy_control_plane.route_executor_restored(receipt, remote, lambda _: None)

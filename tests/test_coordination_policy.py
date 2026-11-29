@@ -222,14 +222,16 @@ def test_later_deployment_cannot_omit_or_change_recorded_optin(monkeypatch, sele
 
 def test_rollback_render_restores_prior_policy_without_rewriting_current_profile(tmp_path, monkeypatch):
     value = json.loads((ROOT / "config/instance.example.json").read_text())
-    value["vm"]["cas_coordination_policy_dir"] = "/private/new-policy"
+    selected = value["vm"]["state_dir"] + "/cas-coordination"
+    value["vm"]["cas_coordination_policy_dir"] = selected
     monkeypatch.setattr(deploy, "INSTANCE", value)
     monkeypatch.setattr(deploy, "HOST", value["deploy_host"]["alias"])
     monkeypatch.setattr(deploy, "VMROOT", value["vm"]["repo_dir"])
+    monkeypatch.setattr(deploy, "remote", lambda action: {"enabled": False} if action == "job-app-origin-policy" else pytest.fail(action))
     prior = {"manifest": manifest()}
     rendered = json.loads(deploy.generation_configuration(tmp_path, prior).read_text())
     assert "CODEX_ACTION_COORDINATION_POLICY" not in rendered["accessories"]["cas"]["env"]["clear"]
-    assert value["vm"]["cas_coordination_policy_dir"] == "/private/new-policy"
+    assert value["vm"]["cas_coordination_policy_dir"] == selected
 
 
 def test_upgrade_without_recorded_policy_directory_refuses_before_any_service_change(tmp_path, monkeypatch):

@@ -50,6 +50,43 @@ connections. On the phone, use the existing ChatGPT Executor connection and
 the two app namespaces: `job-hunt-tracker` for opportunity reads and
 `linkedin-easy-apply` for status and results of a known request key.
 
+### Route-only admission and recovery
+
+1. On the existing tailnet, validate the complete proposed policy with a
+   TCP grant from the Executor VM's exact tailnet IPv4 address to Pi 5-02's
+   exact tailnet IPv4 address, limited to ports 18091 and 18092. Require
+   allow for that source and deny for unrelated peers. Grants are additive.
+   If an existing rule overlaps the two ports for any other source, stop
+   for owner review. Leave that rule and both listeners untouched.
+2. Read back the effective Pi filter using
+   `Tailscale.admission(pi_ip=pi_ip, vm_ip=vm_ip)` with the pinned addresses.
+   Reject missing or cached filter state, or any port whose result is
+   different from `vm_allowed: true, other_source_allowed: false`. Keep the
+   validated policy revision in the existing private deployment record.
+   A successful filter check is a prerequisite for Serve, not a live TCP
+   test. Once enabled, check both ports from the VM and an unrelated peer
+   before supplying upstream credentials to the VM bridge.
+3. Keep the Pi application lifecycle and journal out of route activation.
+   Under the existing deployment locks, record the exact prior Serve
+   mappings, bridge unit states and Kamal origin state. Reserve only the
+   two free Serve ports. Use the reviewed bridge config with distinct
+   inbound and upstream capabilities, and verify missing auth, cross-app
+   auth, and an out-of-scope method are rejected. Preserve unrelated units
+   and origins.
+4. Use `prepare_registration` to record the two exact Executor sources and
+   provider identities, and `stage_account_connections` for separate
+   owner-only secure connections. Submit each bridge's inbound capability
+   only to its own verified Executor connection. Require private binding
+   receipts before enabling use in the phone workflow. Run
+   `verify_executor` for discovery and the safe reads in step 7.
+5. On failure, withdraw only this attempt's two owned Serve mappings
+   first so the Pi endpoints cannot be reached. Restore the previous
+   bridge states and exact Kamal origins, then verify the unchanged
+   control-plane identity. If an Executor source or connection operation
+   has an unknown result, retain its private pending intent and read
+   back the inventory before any repeat attempt. Keep the live app
+   containers, prior app rollback targets, and Pi 4 untouched.
+
 Before live use, verify the existing GitHub environment restriction and owner
 review setting. Provision trusted runner SSH files, approved private package
 pull permissions, bridge/provider credentials and effective tailnet grants
@@ -109,3 +146,25 @@ controller in this draft. Tailnet intent and its fixtures are not evidence of
 live access policy. Do not set an approval flag or expose a deploy/recover
 button to bypass those interlocks. No operator should install these templates
 on the current hosts based on this draft alone.
+
+### Staging the route-only workflow
+
+`deploy/job-apps/job-app-route.workflow.yml.in` is the private caller
+template. Install it as `.github/workflows/job-app-route.yml` in the
+private deployment repository only after source review and pinning the
+reviewed public commit. Keep the public workload deployment commands
+disabled. The route-only request carries no app image or revision.
+
+Before dispatch, the existing fixed Pi forced-command deployment entry
+needs the reviewed modules and a root-owned `reviewed-route-policy.json`
+beside its profile. Supply this receipt only after the policy is saved,
+the complete policy diff is accepted, and the live filter passes. The
+route operation verifies admission again before apply and acceptance.
+On the VM, use `job_app_vm_runtime.plan` and `render_units` with the
+existing `bridge.service.in` template. Stage both user units inactive.
+Existing private credentials, configs and verified Executor account
+bindings are required and remain outside the source artifact.
+
+Recover with the same reviewed public commit and the exact original
+workflow run ID and attempt. Recovery uses only the recorded route,
+origin and bridge ownership and does not call the workload lifecycle.

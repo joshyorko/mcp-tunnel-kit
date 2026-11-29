@@ -1,0 +1,62 @@
+# Review artifact. Install only in the private deploy repo after the policy gate.
+name: Job app routes only
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        required: true
+        type: choice
+        options: [deploy, recover]
+      confirm:
+        description: Enter PI5-02-ROUTES
+        required: true
+        type: string
+      recover_attempt:
+        description: Original run ID and attempt (ID:attempt) for recover only
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: mcp-control-plane-production
+  cancel-in-progress: false
+jobs:
+  route:
+    if: github.repository == 'joshyorko/mcp-tunnel-kit-deploy' && github.ref == 'refs/heads/main' && github.actor == 'joshyorko' && github.triggering_actor == 'joshyorko' && inputs.confirm == 'PI5-02-ROUTES'
+    runs-on: [self-hosted, Linux, ARM64, pi5-01, kamal, mcp-control-plane]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: joshyorko/mcp-tunnel-kit
+          ref: '@REVIEWED_PUBLIC_SHA@'
+          persist-credentials: false
+      - name: Reconcile fixed private routes and verified Executor origins
+        env:
+          OPERATION: ${{ inputs.operation }}
+          RECOVER_ATTEMPT: ${{ inputs.recover_attempt }}
+          REVIEWED_SOURCE: '@REVIEWED_PUBLIC_SHA@'
+        run: |
+          set -euo pipefail
+          [[ "$REVIEWED_SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$REVIEWED_SOURCE" ]]
+          case "$OPERATION" in
+            deploy) test -z "$RECOVER_ATTEMPT"; args=() ;;
+            recover) [[ "$RECOVER_ATTEMPT" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]]; args=(--job-route-recover-attempt "$RECOVER_ATTEMPT") ;;
+            *) exit 1 ;;
+          esac
+          umask 077
+          receipt="$(mktemp -d)"
+          trap 'rm -rf -- "$receipt"' EXIT
+          if ! python3 scripts/deploy_control_plane.py "job-app-route-$OPERATION" "${args[@]}" >"$receipt/out" 2>"$receipt/err"; then
+            echo "Route controller refused. Details withheld."
+            exit 1
+          fi
+          python3 - "$receipt/out" "$OPERATION" <<'PYTHON'
+          import json
+          import sys
+          with open(sys.argv[1], encoding="utf-8") as stream:
+              state = json.load(stream).get("status")
+          allowed = {"accepted", "rolled-back", "prerequisites-blocked", "recovery-required"}
+          print(state if state in allowed else "unverified")
+          sys.exit(state != {"deploy": "accepted", "recover": "rolled-back"}[sys.argv[2]])
+          PYTHON

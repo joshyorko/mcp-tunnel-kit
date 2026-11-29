@@ -37,6 +37,33 @@ class Backend:
 
 
 class TailnetTest(unittest.TestCase):
+    def test_compiled_admission_detects_an_additive_grant_over_broad_access(self):
+        node = copy.deepcopy(NODE)
+        node["Self"]["TailscaleIPs"].append("fd7a:115c:a1e0::2")
+        narrow = {
+            "IPProto": [6], "Srcs": ["100.64.0.3/32"], "SrcCaps": None,
+            "Dsts": [{"Net": "100.64.0.2/32", "Ports": {"First": n, "Last": n}}
+                     for n in (18091, 18092)],
+        }
+        broad = {
+            **narrow, "Srcs": ["0.0.0.0/0", "::/0"],
+            "Dsts": [{"Net": net, "Ports": {"First": 0, "Last": 65535}}
+                     for net in ("0.0.0.0/0", "::/0")],
+        }
+        expected = {"vm_allowed": True, "other_source_allowed": False}
+        netmap = {"Cached": False, "PacketFilter": [narrow]}
+        hosts = {"pi_ip": POLICY["pi_ip"], "vm_ip": POLICY["vm_ip"]}
+        self.assertEqual(tailnet.admission(node, netmap, **hosts),
+                         dict.fromkeys(tailnet.ROUTES, expected))
+        netmap["PacketFilter"].append(broad)
+        self.assertEqual(tailnet.admission(node, netmap, **hosts),
+                         dict.fromkeys(tailnet.ROUTES, {**expected, "other_source_allowed": True}))
+        netmap["PacketFilter"] = [{**narrow, "IPProto": [17]}]
+        self.assertEqual(tailnet.admission(node, netmap, **hosts),
+                         dict.fromkeys(tailnet.ROUTES, {**expected, "vm_allowed": False}))
+        with self.assertRaisesRegex(ValueError, "filter_stale"):
+            tailnet.admission(node, {**netmap, "Cached": True}, **hosts)
+
     def test_reconciles_only_fixed_ports_and_journals_before_writing(self):
         b = Backend()
         owned = tailnet.reconcile(b, POLICY, [], b.persist)
@@ -91,3 +118,26 @@ class TailnetTest(unittest.TestCase):
             adapter.set_route("tracker", enabled=True)
             self.assertEqual(run.call_args.args,
                              ("serve", "--bg", "--tcp=18091", "tcp://127.0.0.1:3332"))
+
+
+def test_dual_stack_admission_requires_same_vm_and_denies_broad_ipv6():
+    node = copy.deepcopy(NODE)
+    pi6 = "fd7a:115c:a1e0::2"
+    vm6 = "fd7a:115c:a1e0::3"
+    node["Self"]["TailscaleIPs"].append(pi6)
+    node["Peer"]["nodekey"]["TailscaleIPs"].append(vm6)
+    rule = {
+        "IPProto": [6], "Srcs": ["100.64.0.3/32", vm6 + "/128"], "SrcCaps": None,
+        "Dsts": [{"Net": net, "Ports": {"First": 18091, "Last": 18092}}
+                 for net in ("100.64.0.2/32", pi6 + "/128")],
+    }
+    inputs = dict(pi_ip=POLICY["pi_ip"], vm_ip=POLICY["vm_ip"], pi_ipv6=pi6, vm_ipv6=vm6)
+    netmap = {"Cached": False, "PacketFilter": [rule]}
+    expected = {"vm_allowed": True, "other_source_allowed": False}
+    assert tailnet.admission(node, netmap, **inputs) == dict.fromkeys(tailnet.ROUTES, expected)
+    rule["Srcs"].append("fd7a:115c:a1e0::/48")
+    assert tailnet.admission(node, netmap, **inputs) == dict.fromkeys(
+        tailnet.ROUTES, {**expected, "other_source_allowed": True})
+    rule["Srcs"] = ["100.64.0.3/32"]
+    assert tailnet.admission(node, netmap, **inputs) == dict.fromkeys(
+        tailnet.ROUTES, {**expected, "vm_allowed": False})
