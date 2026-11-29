@@ -1197,10 +1197,10 @@ def assert_running_socket_pair(images, *, inspect=subprocess.check_output):
             container, = json.loads(inspect(prefix + ["container","inspect",name], timeout=12))
         except (OSError, ValueError, subprocess.SubprocessError):
             raise ValueError("image_not_qualified") from None
-        if (reference not in image["RepoDigests"] or image["Id"] != digest or
+        if (reference not in image["RepoDigests"] or image["Id"] not in {digest, reference.split("@", 1)[1]} or
                 (image["Os"], image["Architecture"]) != ("linux","arm64") or
                 image["Config"]["Labels"].get("org.opencontainers.image.revision") != revision or
-                container["Image"] != digest or not container["State"]["Running"] or
+                container["Image"] != image["Id"] or not container["State"]["Running"] or
                 not any(m.get("Type") == "bind" and m.get("Source") == source and m.get("Destination") == dest
                         for m in container["Mounts"])):
             raise ValueError("image_not_qualified")
