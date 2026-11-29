@@ -1072,7 +1072,7 @@ def memoryd_rollout_begin(data):
             or before.get('authority')!='kamal' or before.get('tunnel_count')!=1
             or data['adapter_sha256']==pin.get('adapter_sha256')):
         raise ValueError('MemoryD rollout baseline is invalid')
-    _verify_registered_memoryd_app()
+    read_app = _verify_registered_memoryd_app()
     if not _memoryd_rollout_workers_clear():
         raise ValueError('MemoryD rollout workers are active')
     _memoryd_rollout_exclusion(data['rollout_id'])
@@ -1093,6 +1093,7 @@ def memoryd_rollout_begin(data):
             'old_pin_sha256':hashlib.sha256(pin_raw).hexdigest(),
             'current_sha256':hashlib.sha256(current_raw).hexdigest(),'before':before,
             'container_identities':_memoryd_rollout_container_identities(),
+            'read_app':read_app,
             'old_modes':{'store':0o700,'bootstrap':0o700,'current':0o600,'pin':0o600}}
     _memoryd_publish_once(intent_path,(json.dumps(intent,sort_keys=True)+'\n').encode())
     _memoryd_publish_once(active,(json.dumps({'rollout_id':data['rollout_id']})+'\n').encode())
@@ -1235,9 +1236,63 @@ return {paths:list.items.map(item=>item.path),ok:value.isError!==true && data.ok
     return {'status':'PASS','tool_count':3,'recall_max_tokens':64,'recall_mode':'debugging'}
 
 
+def _memoryd_rollout_verify_read_app(intent):
+    expected=intent.get('read_app')
+    if not expected or _verify_registered_memoryd_app()!=expected:
+        raise ValueError('MemoryD rollout read app identity changed or was not recorded')
+
+
+def memoryd_rollout_backend(data, *, verify=False):
+    """Authorize or verify one backend switch under the existing rollout fence."""
+    if not isinstance(data,dict) or set(data)!={'rollout_id','phase','image'}:
+        raise ValueError('MemoryD backend switch request is invalid')
+    phase=data['phase'];image=data['image']
+    if (phase not in ('candidate','rollback') or not isinstance(image,str)
+            or not re.fullmatch(r'ghcr\.io/joshyorko/codex-memoryd@sha256:[a-f0-9]{64}',image)
+            or (phase=='rollback')!=(image==MEMORYD_IMAGE)):
+        raise ValueError('MemoryD backend switch pin is invalid')
+    path,intent,_=_memoryd_rollout_intent({'rollout_id':data['rollout_id']})
+    if intent['status']!='prepared' or not _memoryd_rollout_workers_clear():
+        raise ValueError('MemoryD backend switch requires an exclusive prepared fence')
+    volume=f"codex-memoryd-{data['rollout_id']}-{phase}"
+    selected={'phase':phase,'image':image,'volume':volume}
+    previous=intent.get('backend_switch')
+    if verify:
+        if previous!=selected:
+            raise ValueError('MemoryD backend switch was not recorded')
+        rows=json.loads(run(['docker','inspect','mcp-control-plane-memoryd']))
+        if len(rows)!=1:
+            raise ValueError('MemoryD backend identity is ambiguous')
+        row=rows[0]
+        mounts=[mount for mount in row.get('Mounts',[]) if mount.get('Destination')=='/data']
+        if (row.get('Config',{}).get('Image')!=image
+                or row.get('State',{}).get('Health',{}).get('Status')!='healthy'
+                or len(mounts)!=1 or mounts[0].get('Name')!=volume):
+            raise ValueError('MemoryD switched backend does not match its healthy image and volume')
+        shared='mcp-control-plane-memoryd'
+        before={k:v for k,v in intent['container_identities'].items() if k!=shared}
+        after={k:v for k,v in _memoryd_rollout_container_identities().items() if k!=shared}
+        if before!=after:
+            raise ValueError('Unrelated accessory identity changed during MemoryD switch')
+        _memoryd_rollout_verify_read_app(intent)
+        return {'status':'verified-fenced','phase':phase}
+    if (phase=='candidate' and previous is not None
+            or phase=='rollback' and (not previous or previous['phase']!='candidate')):
+        raise ValueError('MemoryD backend switch order is invalid; reconcile before retry')
+    volumes=json.loads(run(['docker','volume','inspect',volume]))
+    if (len(volumes)!=1 or volumes[0].get('Name')!=volume or volumes[0].get('Driver')!='local'
+            or (volumes[0].get('Labels') or {}).get('mcp-control-plane.memoryd-rollout')!=data['rollout_id']):
+        raise ValueError('MemoryD prepared volume does not belong to this rollout')
+    intent['backend_switch']=selected
+    write(path,intent)
+    return {'status':'switch-recorded','phase':phase}
+
+
 def memoryd_rollout_accept(data):
     """Run the existing checks without making fenced receipt files writable."""
     path,intent,old=_memoryd_rollout_intent(data)
+    if intent.get('backend_switch'):
+        raise ValueError('Backend switch must be reconciled before adapter acceptance')
     if intent['status'] not in ('selected','accepted'):
         raise ValueError('MemoryD rollout pin has not been selected')
     if not _memoryd_rollout_workers_clear():raise ValueError('MemoryD rollout workers are active')
@@ -1251,7 +1306,7 @@ def memoryd_rollout_accept(data):
         return original_private(path)
     globals()['private']=fenced_private
     try:
-        health=memoryd_health();after=snapshot();_verify_registered_memoryd_app()
+        health=memoryd_health();after=snapshot();_memoryd_rollout_verify_read_app(intent)
         probe=smoke();semantic=_memoryd_rollout_executor_accept()
     finally:globals()['private']=original_private
     before=intent['before']
@@ -1291,6 +1346,8 @@ def _memoryd_rollout_unfence(data,path,intent,status):
 def memoryd_rollout_finish(data):
     """Unfence only after acceptance; STORE is the final admission gate."""
     path,intent,old=_memoryd_rollout_intent(data)
+    if intent.get('backend_switch'):
+        raise ValueError('Backend switch must be reconciled before fence release')
     if intent['status']!='accepted':raise ValueError('MemoryD rollout has not passed acceptance')
     if not _memoryd_rollout_workers_clear():raise ValueError('MemoryD rollout workers are active')
     live=_memoryd_rollout_live_adapter()
@@ -1300,6 +1357,7 @@ def memoryd_rollout_finish(data):
     new_pin=(json.dumps({**_memoryd_json(old),'adapter_sha256':intent['new_adapter_sha256']})+'\n').encode()
     if _memoryd_read_owned(STATE/'bootstrap/memoryd-adapter-image.json',mode=0o400)!=new_pin:
         raise ValueError('MemoryD rollout pin changed after acceptance')
+    _memoryd_rollout_verify_read_app(intent)
     _memoryd_rollout_unfence(data,path,intent,'complete')
     return {'status':'complete','rollout_id':data['rollout_id'],
             'adapter_sha256':intent['new_adapter_sha256'],'identity_preserved':True}
@@ -1308,6 +1366,8 @@ def memoryd_rollout_finish(data):
 def memoryd_rollout_abort(data):
     """Release a fence only if the original adapter is still fully healthy."""
     path,intent,old=_memoryd_rollout_intent(data)
+    if intent.get('backend_switch'):
+        raise ValueError('Backend switch must be reconciled before fence release')
     if intent['status']!='prepared':raise ValueError('MemoryD rollout cannot abort a selected pin')
     if not _memoryd_rollout_workers_clear():raise ValueError('MemoryD rollout workers are active')
     live=_memoryd_rollout_live_adapter()
@@ -1323,7 +1383,7 @@ def memoryd_rollout_abort(data):
         return original_private(path)
     globals()['private']=fenced_private
     try:
-        health=memoryd_health();after=snapshot();_verify_registered_memoryd_app();probe=smoke()
+        health=memoryd_health();after=snapshot();_memoryd_rollout_verify_read_app(intent);probe=smoke()
     finally:globals()['private']=original_private
     before=intent['before']
     if (health.get('status')!='PASS' or health.get('adapter_sha256')!=intent['old_adapter_sha256']
@@ -4203,9 +4263,11 @@ def activation_cleanup(activation_id,attempted_services):
 
 
 def wait_service(owner,name):
+    container = ('mcp-control-plane-memoryd' if (owner,name)==('kamal','memoryd')
+                 else NAMES[owner][name])
     deadline=time.monotonic()+180
     while time.monotonic()<deadline:
-        r=json.loads(run(['docker','inspect',NAMES[owner][name]]))[0]
+        r=json.loads(run(['docker','inspect',container]))[0]
         if r['State'].get('Health',{}).get('Status')=='healthy': return
         time.sleep(3)
     raise ValueError('Managed service health deadline failed: '+name)
@@ -4920,7 +4982,7 @@ def main():
                         'devsy-tap-reconcile-plan','devsy-tap-reconcile',
                         'devsy-tap-rollback-plan','devsy-tap-rollback'):
         STORE.mkdir(mode=0o700,exist_ok=True)
-    data=json.load(sys.stdin) if action in ('job-app-socket-runtime','job-app-origins-exact','job-app-origins-compatible','job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
+    data=json.load(sys.stdin) if action in ('job-app-socket-runtime','job-app-origins-exact','job-app-origins-compatible','job-app-runtime','executor-image-check','native-acceptance-record','tunnel-key-prepare','images','image-check','network','network-check','wait','commit','baseline','set-current','rollback-commit','restart-local','activation-plan','activation-preflight','activation-begin','activation-pull-images','activation-install','activation-track','activation-seed','activation-network','activation-identity','activation-cleanup','activation-record','activation-memoryd-wait','activation-memoryd-network','activation-memoryd-restore','smoke','native-drift','memoryd-adapter-prepare','memoryd-adapter-finalize','memoryd-transfer-prepare','memoryd-import-bundles','memoryd-network-allow','memoryd-app-register','memoryd-registration-reconcile','memoryd-legacy-reconcile','memoryd-identity-reconcile','memoryd-rollout-lock-check','memoryd-rollout-backend-prepare','memoryd-rollout-backend-verify','memoryd-rollout-begin','memoryd-rollout-wait','memoryd-rollout-select','memoryd-rollout-accept','memoryd-rollout-finish','memoryd-rollout-abort','memoryd-rollout-reconcile','memoryd-rollout-release-check','devsy-plan','devsy-check','devsy-rollback-plan','devsy-apply','devsy-rollback','devsy-scope-rebind-check','devsy-scope-rebind','devsy-bridge-path-check','devsy-bridge-path-apply','devsy-tap-reconcile-plan','devsy-tap-reconcile','devsy-tap-rollback-plan','devsy-tap-rollback') else {}
     if action == 'backup':
         raw = sys.stdin.read()
         data = json.loads(raw) if raw else {}
@@ -4999,6 +5061,8 @@ def main():
         if not isinstance(data,dict) or set(data)!={'rollout_id'} or not re.fullmatch(r'[a-f0-9]{32}',str(data.get('rollout_id',''))):
             raise ValueError('MemoryD rollout identity is invalid')
         _memoryd_rollout_exclusion(data['rollout_id']);result={'owned':True}
+    elif action in ('memoryd-rollout-backend-prepare','memoryd-rollout-backend-verify'):
+        result=memoryd_rollout_backend(data,verify=action.endswith('-verify'))
     elif action=='memoryd-rollout-begin':result=memoryd_rollout_begin(data)
     elif action=='memoryd-rollout-wait':result=memoryd_rollout_wait(data)
     elif action=='memoryd-rollout-select':result=memoryd_rollout_select(data)

@@ -151,6 +151,36 @@ def test_memoryd_lifecycle_fixture_renderer_uses_disposable_volume_and_distinct_
                            memoryd_lifecycle_fixture={**rollback_fixture, "volume": fixture["volume"]})
 
 
+def test_cutover_models_limit_accessories_and_keep_rollback_pins():
+    baseline = rendered()["accessories"]
+    prior = {
+        "status": "captured",
+        "backend_image": baseline["memoryd"]["image"],
+        "adapter_image": baseline["memoryd-mcp"]["image"],
+        "adapter_sha256": "a" * 64,
+    }
+    pins = {
+        "prior": prior, "release_image": "ghcr.io/joshyorko/codex-memoryd@sha256:" + "b" * 64,
+        "adapter_sha256": "c" * 64, "migration_id": "d" * 32,
+    }
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "kamal_model.py")],
+        input=json.dumps({"profile": profile(), "manifest": manifest(), "memoryd_cutover": pins}),
+        text=True, capture_output=True, check=True,
+    )
+    outputs = json.loads(result.stdout)
+    for phase in ("candidate", "rollback"):
+        accessories = outputs[phase]["accessories"]
+        assert set(accessories) == {"memoryd", "memoryd-mcp"}
+        assert accessories["memoryd"]["volumes"] == [f"codex-memoryd-{pins['migration_id']}-{phase}:/data"]
+        assert accessories["memoryd-mcp"]["env"] == baseline["memoryd-mcp"]["env"]
+    assert outputs["candidate"]["accessories"]["memoryd"]["image"] == pins["release_image"]
+    assert outputs["rollback"]["accessories"]["memoryd"]["image"] == prior["backend_image"]
+    assert "/"+prior["adapter_sha256"]+"/" in outputs["rollback"]["accessories"]["memoryd-mcp"]["volumes"][0]
+    with pytest.raises(ValueError, match="Invalid MemoryD cutover pins"):
+        kamal_model.render_memoryd_cutover(profile(), manifest(), **{**pins, "release_image": "memoryd:latest"})
+
+
 def test_accessory_model_keeps_private_control_plane_topology_and_order():
     config = rendered()
 
