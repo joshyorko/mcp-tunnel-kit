@@ -430,3 +430,36 @@ def test_backend_health_wait_resolves_the_memoryd_accessory(monkeypatch):
 
     monkeypatch.setattr(host, 'run', inspect)
     host.wait_service('kamal', 'memoryd')
+
+
+@pytest.mark.parametrize(('phase', 'status'), [('candidate', 'complete'), ('rollback', 'aborted')])
+def test_backend_finish_preserves_read_app_and_records_selected_pin(rollout_state, monkeypatch, phase, status):
+    request = {'rollout_id': rollout_state['request']['rollout_id']}
+    host.memoryd_rollout_begin(rollout_state['request'])
+    path, intent, _ = host._memoryd_rollout_intent(request)
+    image = host.MEMORYD_IMAGE if phase == 'rollback' else 'ghcr.io/joshyorko/codex-memoryd@sha256:' + 'f' * 64
+    selected = {'phase': phase, 'image': image, 'volume': f"codex-memoryd-{request['rollout_id']}-{phase}"}
+    intent['backend_switch'] = selected
+    host.write(path, intent)
+    monkeypatch.setattr(host, 'run', lambda argv: json.dumps([{
+        'Config': {'Image': image}, 'State': {'Health': {'Status': 'healthy'}},
+        'Mounts': [{'Destination': '/data', 'Name': selected['volume']}],
+    }]).encode())
+    old_adapter = intent['old_adapter_sha256']
+    monkeypatch.setattr(host, '_memoryd_rollout_live_adapter', lambda: {
+        'adapter_sha256': old_adapter, 'image': rollout_state['image'], 'state': 'running', 'health': 'healthy',
+    })
+    monkeypatch.setattr(host, '_memoryd_rollout_executor_accept', lambda: {'status': 'PASS'})
+    monkeypatch.setattr(host, '_verify_registered_memoryd_app', lambda: {'id': 'replacement'})
+    with pytest.raises(ValueError, match='read app identity'):
+        host.memoryd_rollout_finish(request)
+    backend_pin = rollout_state['bootstrap'] / 'memoryd-backend.json'
+    assert not backend_pin.exists()
+    monkeypatch.setattr(host, '_verify_registered_memoryd_app', lambda: {'id': 'fixture'})
+    assert host.memoryd_rollout_finish(request)['status'] == status
+    assert json.loads(backend_pin.read_text()) == selected
+    monkeypatch.setattr(host, 'memoryd_health', lambda: {
+        'status': 'PASS', 'adapter_image': rollout_state['image'], 'adapter_sha256': old_adapter,
+        'memoryd_image': image, 'persistent_volume': selected['volume'],
+    })
+    assert host.memoryd_rollout_release_check(request)['safe_to_release'] is True

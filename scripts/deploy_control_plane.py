@@ -352,6 +352,20 @@ def kamal_rollout_switch_backend(config, rollout_id, docker_config, *, phase):
     return result
 
 
+def kamal_rollout_complete_backend(config, rollout_id, docker_config, *, phase):
+    """Apply a prepared switch and finalize while the protected caller holds the VM lock."""
+    kamal_rollout_switch_backend(config,rollout_id,docker_config,phase=phase)
+    data={'rollout_id':rollout_id}
+    result=remote('memoryd-rollout-finish',data)
+    expected='complete' if phase=='candidate' else 'aborted'
+    if result.get('status')!=expected or result.get('identity_preserved') is not True:
+        raise ValueError('MemoryD backend finish was not verified')
+    if remote('memoryd-rollout-release-check',data).get('safe_to_release') is not True:
+        raise ValueError('MemoryD backend lock cannot be released')
+    kamal_rollout_lock(config,'release',rollout_id,docker_config)
+    return result
+
+
 def kamal_rollout_lock(config, operation, rollout_id, docker_config):
     if operation not in ('acquire','release') or not re.fullmatch(r'[a-f0-9]{32}',str(rollout_id)):
         raise ValueError('MemoryD rollout Kamal lock request is invalid')

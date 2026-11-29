@@ -689,8 +689,13 @@ def memoryd_health(*, activation_id=None):
             raise ValueError('MemoryD accessory runtime contract failed')
         return dict(item.split('=', 1) for item in config.get('Env', []) if '=' in item)
 
+    backend_pin = STATE/'bootstrap/memoryd-backend.json'
+    image, volume = MEMORYD_IMAGE, MEMORYD_VOLUME
+    if os.path.lexists(backend_pin):
+        saved = _memoryd_json(_memoryd_read_owned(backend_pin))
+        image, volume = saved['image'], saved['volume']
     memory_env = assert_container(
-        memoryd, image=MEMORYD_IMAGE, memory=268_435_456, nano_cpus=500_000_000
+        memoryd, image=image, memory=268_435_456, nano_cpus=500_000_000
     )
     bridge_env = assert_container(
         bridge, image=expected_bridge_image, memory=134_217_728, nano_cpus=250_000_000
@@ -703,7 +708,7 @@ def memoryd_health(*, activation_id=None):
     if memoryd.get('Config', {}).get('User') != '10001:10001':
         raise ValueError('MemoryD container must retain its non-root image user')
     volume_mounts = [mount for mount in memoryd.get('Mounts', [])
-                     if mount.get('Name') == MEMORYD_VOLUME and mount.get('Destination') == '/data']
+                     if mount.get('Name') == volume and mount.get('Destination') == '/data']
     bridge_mounts = [mount for mount in bridge.get('Mounts', [])
                      if mount.get('Destination') == '/opt/tunnel-kit/codex_memoryd_mcp.py'
                      and mount.get('Source','').startswith(str(STATE / 'memoryd-adapter') + '/')
@@ -735,12 +740,12 @@ def memoryd_health(*, activation_id=None):
         raise ValueError('MemoryD listeners do not match the private bind contract')
     return {
         'status': 'PASS',
-        'memoryd_image': MEMORYD_IMAGE,
+        'memoryd_image': image,
         'adapter_image': expected_bridge_image,
         'adapter_sha256': adapter_path.parent.name,
         'backend_bind': '127.0.0.1:8787',
         'mcp_bind': f'{gateway}:8090',
-        'persistent_volume': MEMORYD_VOLUME,
+        'persistent_volume': volume,
         'existing_tunnel_count': baseline['tunnel_count'],
         'existing_control_plane_healthy': baseline['healthy'],
     }
@@ -1346,8 +1351,26 @@ def _memoryd_rollout_unfence(data,path,intent,status):
 def memoryd_rollout_finish(data):
     """Unfence only after acceptance; STORE is the final admission gate."""
     path,intent,old=_memoryd_rollout_intent(data)
-    if intent.get('backend_switch'):
-        raise ValueError('Backend switch must be reconciled before fence release')
+    if selected:=intent.get('backend_switch'):
+        request={**data,'phase':selected['phase'],'image':selected['image']}
+        memoryd_rollout_backend(request,verify=True)
+        if _memoryd_read_owned(STATE/'bootstrap/memoryd-adapter-image.json',mode=0o400)!=old:
+            raise ValueError('MemoryD backend switch requires the original adapter pin')
+        bridge=_memoryd_rollout_live_adapter()
+        if bridge!={'adapter_sha256':intent['old_adapter_sha256'],'image':intent['adapter_image'],
+                    'state':'running','health':'healthy'}:
+            raise ValueError('MemoryD backend switch requires the original healthy read adapter')
+        _memoryd_rollout_executor_accept()
+        _memoryd_rollout_exclusion(data['rollout_id'])
+        bootstrap=STATE/'bootstrap'
+        os.chmod(bootstrap,0o700,follow_symlinks=False)
+        try:
+            write(bootstrap/'memoryd-backend.json',selected)
+        finally:
+            os.chmod(bootstrap,0o500,follow_symlinks=False)
+        status='complete' if selected['phase']=='candidate' else 'aborted'
+        _memoryd_rollout_unfence(data,path,intent,status)
+        return {'status':status,'rollout_id':data['rollout_id'],'identity_preserved':True}
     if intent['status']!='accepted':raise ValueError('MemoryD rollout has not passed acceptance')
     if not _memoryd_rollout_workers_clear():raise ValueError('MemoryD rollout workers are active')
     live=_memoryd_rollout_live_adapter()
@@ -1483,7 +1506,7 @@ def memoryd_rollout_release_check(data):
     if not _memoryd_rollout_workers_clear():raise ValueError('MemoryD rollout workers are active')
     current_raw=_memoryd_read_owned(STORE/'current.json')
     pin_raw=_memoryd_read_owned(STATE/'bootstrap/memoryd-adapter-image.json')
-    health=memoryd_health();after=snapshot();_verify_registered_memoryd_app()
+    health=memoryd_health();after=snapshot();read_app=_verify_registered_memoryd_app()
     current=_memoryd_json(current_raw);pin=_memoryd_json(pin_raw)
     _memoryd_adapter_image(current,pin)
     if (health.get('status')!='PASS' or after.get('authority')!='kamal' or after.get('tunnel_count')!=1
@@ -1504,11 +1527,25 @@ def memoryd_rollout_release_check(data):
         if hashlib.sha256(old).hexdigest()!=intent.get('old_pin_sha256'):
             raise ValueError('MemoryD rollout release saved pin changed')
         before=intent['before']
+        identities=_memoryd_rollout_container_identities()
+        expected_identities=intent.get('container_identities')
+        if selected:=intent.get('backend_switch'):
+            backend='mcp-control-plane-memoryd'
+            identities={k:v for k,v in identities.items() if k!=backend}
+            expected_identities={k:v for k,v in expected_identities.items() if k!=backend}
+            if (intent['status'] not in ('complete','aborted') or pin_raw!=old
+                    or selected['phase']!=('candidate' if intent['status']=='complete' else 'rollback')
+                    or health.get('memoryd_image')!=selected['image']
+                    or health.get('persistent_volume')!=selected['volume']
+                    or read_app!=intent.get('read_app')):
+                raise ValueError('MemoryD backend release verification changed')
         if (after.get('identity')!=before.get('identity') or after.get('inventory')!=before.get('inventory')
                 or after.get('source_sha')!=before.get('source_sha')
-                or _memoryd_rollout_container_identities()!=intent.get('container_identities')):
+                or identities!=expected_identities):
             raise ValueError('MemoryD rollout release identity changed')
-        if intent['status']=='complete':
+        if selected:
+            status=intent['status']
+        elif intent['status']=='complete':
             new=(json.dumps({**_memoryd_json(old),'adapter_sha256':intent['new_adapter_sha256']})+'\n').encode()
             if (pin_raw!=new or health.get('adapter_sha256')!=intent['new_adapter_sha256']
                     or health.get('adapter_image')!=intent['adapter_image']
