@@ -651,5 +651,23 @@ def test_released_binary_snapshot_passes_capture_validation(tmp_path):
     assert facts['record_count'] >= 1 and facts['profile'] == 'personal'
     with sqlite3.connect(source) as original:
         assert original.execute("SELECT instance_id FROM instance_metadata WHERE singleton_key='default'").fetchone() == (facts['source_instance_id'],)
-    with sqlite3.connect(root / 'backup.db') as restored:
+    with sqlite3.connect((root / 'backup.db').as_uri() + '?mode=ro&immutable=1', uri=True) as restored:
         assert restored.execute('SELECT count(*) FROM fixture_live_wal').fetchone() == (1,)
+    candidate = os.environ.get('CODEX_MEMORYD_MIGRATION_TEST_BINARY')
+    if candidate:
+        from memoryd_migration import prepare
+        approved = {key: facts[key] for key in
+                    ('backup_sha256', 'backup_manifest_sha256', 'adapter_sha256')}
+        approved.update(prior_sha256=host.file_sha256(Path(binary)),
+                        candidate_sha256=host.file_sha256(Path(candidate)),
+                        candidate_source_sha='adc56dcfd94045dc3d1105f7c874493b1c4742e9')
+        output = tmp_path / 'migration'
+        with pytest.raises(ValueError, match='approved migration pins'):
+            prepare(root, output, Path(binary), Path(candidate),
+                    dict(approved, backup_sha256='0' * 64))
+        assert not output.exists()
+        assert prepare(root, output, Path(binary), Path(candidate), approved)['status'] == 'prepared-offline'
+        for phase in ('candidate', 'rollback'):
+            with sqlite3.connect(output / phase / 'memory.db') as restored:
+                assert restored.execute('SELECT value FROM fixture_live_wal').fetchall() == [('committed',)]
+        assert host.file_sha256(root / 'backup.db') == before
