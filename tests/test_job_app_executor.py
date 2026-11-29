@@ -53,6 +53,7 @@ def test_generated_tracker_app_uses_its_own_bridge_secret_and_read_allowlist():
     assert 'name: "Job Hunt Tracker private bridge capability"' in source
     assert 'Authorization: "Bearer " + accounts.tracker.fields.token' in source
     assert "cache.forAccount(accounts.tracker)" in source
+    assert "account: accounts.tracker" in source
     for tool in APP_CONTRACTS["tracker"]["readonly_tools"]:
         assert json.dumps(tool) in source
     assert "JHT_MCP_READ_ONLY_TOKENS" not in source
@@ -66,6 +67,7 @@ def test_generated_easy_apply_app_uses_distinct_bridge_secret_and_read_only_allo
     assert 'name: "LinkedIn Easy Apply private bridge capability"' in source
     assert 'Authorization: "Bearer " + accounts.easyApply.fields.token' in source
     assert "cache.forAccount(accounts.easyApply)" in source
+    assert "account: accounts.easyApply" in source
     for tool in APP_CONTRACTS["easy_apply"]["readonly_tools"]:
         assert json.dumps(tool) in source
     readonly = source.split("const readonlyTools = new Set(", 1)[1].split(")", 1)[0]

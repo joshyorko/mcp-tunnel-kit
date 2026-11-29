@@ -115,7 +115,7 @@ const readonlyTools = new Set({reads})
 export default defineApp({{ accounts: {{ {account}: service }} }}, async ({{ accounts, signal, cache }}) => ({{
   tools: withApprovals(await mcpRouter({{
     url: {json.dumps(endpoint)},
-    accountId: accounts.{account}.id,
+    account: accounts.{account},
     headers: {{ Authorization: "Bearer " + accounts.{account}.fields.token }},
     cache: cache.forAccount(accounts.{account}), signal,
   }}), (tool, name) => readonlyTools.has(name) ? never() : always()),
