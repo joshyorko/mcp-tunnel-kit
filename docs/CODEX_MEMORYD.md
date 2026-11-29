@@ -163,6 +163,48 @@ Keep both backup and migrated copies for reconciliation. The old daemon must
 never open the migrated database, and rollback discards writes after the
 backup point unless reconciled separately.
 
+### Protected rollout and rollback
+
+This runbook is staged. The adapter-only update command cannot migrate the
+daemon. Activation requires a protected backend workflow with a verified
+release image, a rollback receipt, and an owner-approved change window.
+
+1. Record the exact daemon and Tunnel Kit commits, their passing CI and
+   independent reviews, and the immutable backend and adapter pins. Close
+   the native review findings before activation. Rehearse with those pins,
+   beta.12, a disposable restored database and synthetic keys. Verify native
+   writes and retries, scoped recall, one signed apply and replay, and denial
+   of pending, declined, unsigned and altered applies. Exercise a scheduled
+   tick with the owner key configured and automatic apply requested. Require
+   preview mode, zero memory mutations, and no automatic adoption watermark.
+2. Before a separately authorized cutover, acquire the protected deployment
+   lock and fence all MemoryD writers and controllers. Record the existing
+   read app ID, URL, catalog and account binding, the daemon and bridge pins,
+   and Executor and tunnel identity. Make and verify a native v0.1.0 backup
+   after the write fence. Record its digest and the restore target. Keep
+   the note-only writer disabled.
+3. Migrate the approved datastore through the protected backend workflow.
+   Verify startup, schema, scoped reads and read app identity before adding
+   the writer and approver profiles. Use separate account credentials and
+   keep the signing key with the owner. Leave the approval receipt absent
+   until the owner approves an exact proposal. Keep the fence on if the
+   outcome is unknown.
+4. On failure, disable the two new profiles and remove any staged receipt.
+   Stop candidate writes. Capture and verify a separate candidate backup
+   for reconciliation, then restore the verified pre-upgrade backup to a
+   fresh volume. Boot the pinned v0.1.0 daemon and prior read-only adapter
+   against that restored volume. Verify the original read app ID, URL,
+   catalog and scoped recall before clearing the fence. Keep the migrated
+   copy intact. Reconcile post-backup writes separately before discarding
+   either copy.
+
+**Owner decision.** Approve one protected change window for the recorded
+daemon and bridge pins, separate writer and approver profiles, and the
+verified pre-upgrade backup as the rollback point. The decision authorizes
+the cutover only after the listed review and rehearsal gates pass. It does
+not authorize a Dreamer proposal. Each proposal requires its own owner
+signature.
+
 ## Managed service wiring
 
 `compose.memoryd.yaml` is an opt-in overlay; it is not part of the default
