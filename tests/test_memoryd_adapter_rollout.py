@@ -375,3 +375,49 @@ def test_changed_read_app_blocks_fence_release_after_acceptance(rollout_state, m
     with pytest.raises(ValueError, match='read app identity'):
         host.memoryd_rollout_finish(request)
     assert (rollout_state['state'] / 'memoryd-adapter-rollouts' / 'active.json').exists()
+
+
+def test_backend_candidate_and_rollback_keep_the_fence(rollout_state, monkeypatch):
+    host.memoryd_rollout_begin(rollout_state['request'])
+    rollout_id = rollout_state['request']['rollout_id']
+    candidate = 'ghcr.io/joshyorko/codex-memoryd@sha256:' + 'f' * 64
+    live = {}
+
+    def docker(argv):
+        if argv[1] == 'volume':
+            return json.dumps([{'Name': argv[-1], 'Driver': 'local',
+                                'Labels': {'mcp-control-plane.memoryd-rollout': rollout_id}}]).encode()
+        return json.dumps([live]).encode()
+
+    monkeypatch.setattr(host, 'run', docker)
+    for phase, image in (('candidate', candidate), ('rollback', host.MEMORYD_IMAGE)):
+        request = {'rollout_id': rollout_id, 'phase': phase, 'image': image}
+        assert host.memoryd_rollout_backend(request)['status'] == 'switch-recorded'
+        live.update(Config={'Image': image}, State={'Health': {'Status': 'healthy'}},
+                    Mounts=[{'Destination': '/data', 'Name': 'wrong-volume'}])
+        with pytest.raises(ValueError, match='healthy image and volume'):
+            host.memoryd_rollout_backend(request, verify=True)
+        live['Mounts'][0]['Name'] = f'codex-memoryd-{rollout_id}-{phase}'
+        assert host.memoryd_rollout_backend(request, verify=True)['status'] == 'verified-fenced'
+    with pytest.raises(ValueError, match='fence release'):
+        host.memoryd_rollout_abort({'rollout_id': rollout_id})
+    assert (rollout_state['state'] / 'memoryd-adapter-rollouts' / 'active.json').exists()
+
+
+def test_backend_runner_reboots_only_memoryd_after_fence_admits(tmp_path, monkeypatch):
+    config = tmp_path / 'cutover.json'
+    rollout_id = 'd' * 32
+    config.write_text(json.dumps({'accessories': {'memoryd': {
+        'volumes': [f'codex-memoryd-{rollout_id}-candidate:/data'], 'image': 'fixture'}}}))
+    calls = []
+
+    def remote(action, data):
+        calls.append(action)
+        return {'status': 'verified-fenced' if action.endswith('-verify') else 'switch-recorded'}
+
+    monkeypatch.setattr(deploy, 'remote', remote)
+    monkeypatch.setattr(deploy, 'kamal_rollout_reboot',
+                        lambda *args, accessory: calls.append(accessory))
+    deploy.kamal_rollout_switch_backend(config, rollout_id, 'fixture', phase='candidate')
+    assert calls == ['memoryd-rollout-backend-prepare', 'memoryd', 'wait',
+                     'memoryd-rollout-backend-verify']

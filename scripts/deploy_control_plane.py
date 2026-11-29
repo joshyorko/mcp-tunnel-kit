@@ -319,19 +319,37 @@ def _rollout_kamal_environment(docker_config, *, locked):
     return env
 
 
-def kamal_rollout_reboot(config, rollout_id, docker_config):
-    """Run one adapter-only reboot under our verified persistent Kamal lock."""
+def kamal_rollout_reboot(config, rollout_id, docker_config, *, accessory='memoryd-mcp'):
+    """Run one MemoryD accessory reboot under our verified persistent Kamal lock."""
     if not re.fullmatch(r'[a-f0-9]{32}',str(rollout_id)):
         raise ValueError('MemoryD rollout identity is invalid')
+    if accessory not in ('memoryd','memoryd-mcp'):
+        raise ValueError('Unsupported MemoryD rollout accessory')
     env=_rollout_kamal_environment(docker_config,locked=True)
     remote('memoryd-rollout-lock-check',{'rollout_id':rollout_id})
     argv=['bundle','exec','ruby',str(ROOT/'scripts/kamal_anonymous.rb'),
-          'accessory','reboot','memoryd-mcp','--config-file',str(config)]
+          'accessory','reboot',accessory,'--config-file',str(config)]
     try:result=subprocess.run(argv,env=env,capture_output=True,text=True,timeout=300)
     except (subprocess.TimeoutExpired,OSError):
-        raise RuntimeError('MemoryD adapter reboot outcome unknown; retain fences and reconcile before retry') from None
+        raise RuntimeError('MemoryD accessory reboot outcome unknown; retain fences and reconcile before retry') from None
     if result.returncode:
-        raise RuntimeError('MemoryD adapter reboot outcome unknown; retain fences and reconcile before retry')
+        raise RuntimeError('MemoryD accessory reboot outcome unknown; retain fences and reconcile before retry')
+
+
+def kamal_rollout_switch_backend(config, rollout_id, docker_config, *, phase):
+    """Switch the prepared volume without releasing the lock or fence."""
+    backend=json.loads(config.read_text())['accessories']['memoryd']
+    if backend['volumes']!=[f'codex-memoryd-{rollout_id}-{phase}:/data']:
+        raise ValueError('MemoryD cutover config volume does not match the fenced phase')
+    data={'rollout_id':rollout_id,'phase':phase,'image':backend['image']}
+    if remote('memoryd-rollout-backend-prepare',data).get('status')!='switch-recorded':
+        raise ValueError('MemoryD backend switch was not authorized')
+    kamal_rollout_reboot(config,rollout_id,docker_config,accessory='memoryd')
+    remote('wait',{'owner':'kamal','service':'memoryd'})
+    result=remote('memoryd-rollout-backend-verify',data)
+    if result.get('status')!='verified-fenced':
+        raise ValueError('MemoryD backend switch was not verified')
+    return result
 
 
 def kamal_rollout_lock(config, operation, rollout_id, docker_config):
