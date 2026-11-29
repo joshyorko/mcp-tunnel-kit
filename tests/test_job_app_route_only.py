@@ -85,3 +85,24 @@ def test_render_inactive_unit_artifacts_for_exact_apps():
     for app, unit in job_app_vm_runtime.VM_UNIT.items():
         assert f"ExecStart=/usr/bin/python3 /reviewed/private_app_bridge.py --config /private/{app}.json" in units[unit]
         assert "NoNewPrivileges=true" in units[unit]
+
+
+def test_running_executor_with_exact_origins_is_not_restored_until_smoke_passes():
+    import deploy_control_plane
+
+    state = {"identity": "known", "inventory": {
+        "executor": {"image": "beta12"}, "schema-proxy": {}, "tunnel": {},
+    }}
+    receipt = {"recovery_baseline": state, "recovery_origins": ["original"]}
+
+    def remote(action, data=None):
+        if action == "executor-snapshot-without-cas":
+            return state
+        assert (action, data) == ("job-app-origins-exact", ["original"])
+        return {"compatible": True}
+
+    def unhealthy(_):
+        raise RuntimeError("smoke failed")
+
+    assert not deploy_control_plane.route_executor_restored(receipt, remote, unhealthy)
+    assert deploy_control_plane.route_executor_restored(receipt, remote, lambda _: None)

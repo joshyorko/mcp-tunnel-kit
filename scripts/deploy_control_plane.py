@@ -1831,6 +1831,23 @@ def redeploy_pinned_executor(directory):
 
 
 
+def route_executor_restored(recovery, remote_call, check_smoke):
+    """Do not treat a running container or matching origin bit as recovery."""
+    try:
+        expected = recovery['recovery_baseline']
+        current = remote_call('executor-snapshot-without-cas')
+        if (current['identity'] != expected['identity']
+                or current['inventory']['executor']['image'] != expected['inventory']['executor']['image']
+                or any(current['inventory'][unit] != expected['inventory'][unit]
+                       for unit in ('schema-proxy', 'tunnel'))
+                or remote_call('job-app-origins-exact', recovery['recovery_origins']) != {'compatible':True}):
+            return False
+        check_smoke(None)
+        return True
+    except (OSError, ValueError, TimeoutError, RuntimeError, KeyError, subprocess.SubprocessError):
+        return False
+
+
 def job_apps_workflow(operation, directory, *, route_attempt=None):
     """The protected runner holds the existing VM deployment lock."""
     from job_app_release import ForcedSSH, github_protection, operate, qualify
@@ -1903,11 +1920,11 @@ def job_apps_workflow(operation, directory, *, route_attempt=None):
             # does not imply that Kamal did not change the container.
             baseline.update(remote('executor-snapshot-without-cas'))
             reboot(origins)
-        if phase=='rollback' and 'restore_origins_enabled' in result and (
-                result['restore_origins_enabled']!=result.get('origins_enabled')):
-            reboot(origins if result['restore_origins_enabled'] else None,
-                   result if 'recovery_baseline' in result else None)
-            return remote('job-app-runtime',payload)
+        if phase=='rollback' and 'recovery_baseline' in result:
+            candidate = origins if result['restore_origins_enabled'] else None
+            if not route_executor_restored(result, remote, smoke):
+                reboot(candidate, result)
+            return remote('job-app-runtime',dict(payload, rollback_verified=True))
         return result
 
     if route_attempt is not None:
