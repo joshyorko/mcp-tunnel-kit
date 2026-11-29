@@ -9,6 +9,7 @@ EXPECTED = {
     "job-app-loopback-check": "prerequisites-ready",
     "job-app-route-deploy": "accepted",
     "job-app-route-recover": "rolled-back",
+    "job-app-transport-refresh": "transport-refreshed",
 }
 STATUSES = set(EXPECTED.values()) | {"prerequisites-blocked", "recovery-required", "deployed-awaiting-discovery"}
 REASONS = {"socket-peer-files-invalid", "app-publisher-receipt-missing", "socket-rollout-already-journaled",
@@ -35,7 +36,7 @@ def main(operation, original):
         print(status)
         if report.get("reason") in REASONS:
             print(report["reason"])
-        if status == "accepted":
+        if status in {"accepted", "transport-refreshed"}:
             if report.get("catalogs") != {"tracker": 11, "easy_apply": 36}:
                 raise ValueError
             print("Tracker 11; Easy Apply 36")

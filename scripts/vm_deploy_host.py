@@ -4889,7 +4889,7 @@ def job_app_socket_runtime(data):
     journal = root / 'socket-cutover.json'
     phase = data['phase']
     attempt = data['attempt']
-    if phase not in {'check', 'begin', 'start', 'verify', 'commit', 'restore', 'stop', 'finish'} or not re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', attempt):
+    if phase not in {'check', 'begin', 'start', 'verify', 'commit', 'restore', 'stop', 'finish', 'transport-refresh'} or not re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', attempt):
         raise ValueError('Invalid socket route request')
     existing = json.loads(private(journal)) if journal.exists() else None
 
@@ -4911,7 +4911,8 @@ def job_app_socket_runtime(data):
         if len(ids) != 1:
             raise ValueError('Ambiguous bridge identity')
         row, = json.loads(run(['docker','inspect',ids[0]]))
-        if row['Config']['Labels'].get('org.mcp.job-socket-attempt') != attempt:
+        owner_attempt = existing['attempt'] if phase == 'transport-refresh' and existing else attempt
+        if row['Config']['Labels'].get('org.mcp.job-socket-attempt') != owner_attempt:
             raise ValueError('Unrelated socket bridge already exists')
         return row
 
@@ -4919,6 +4920,76 @@ def job_app_socket_runtime(data):
         os.environ['EXECUTOR_URL'] = 'http://127.0.0.1:4312'
         os.environ['EXECUTOR_PAT_FILE'] = str(STATE / 'secrets/executor-pat')
         return control.executor_session()
+
+    if phase == 'transport-refresh':
+        executor, runtime = components()
+        row = bridge()
+        if (not existing or existing['phase'] != 'accepted' or not row or not row['State']['Running']
+                or row['Image'] != runtime['Image'] or row['Image'] != existing['runtime']
+                or row['HostConfig']['NetworkMode'] != 'container:' + executor['Id']
+                or row['HostConfig']['PortBindings']):
+            raise ValueError('Socket transport refresh requires the accepted isolated bridge')
+        stage = Path(existing['stage'])
+        if stage != root / ('socket-source-' + existing['attempt'].replace(':', '-')):
+            raise ValueError('Unknown socket transport source path')
+        _verify_private_directory(stage)
+        mounts = {m['Destination']: (m['Source'], m['RW']) for m in row['Mounts']}
+        if mounts != {'/opt/job-peer': (str(stage), False), '/run/job-peer': (str(identity), False)}:
+            raise ValueError('Socket transport mounts differ')
+        pins = {
+            'job_app_unix_forward.py': ('213e0156b5e0a7ccd21297475dde10c31aab4504b0d8a4e1d16e7a661f3a4341',
+                                       '64f160aa7862377c3d768aef2618ab43e27e4aef423245f7c3f092a6fd624263'),
+            'job_app_ssh_bridge.py': ('6a53c6798f70a6417a5f5c4dac0aff66a65a0c1e021b074ea1a293cb0a9075db',
+                                      'ca773a7057b0e5bcf964f592a70daba671407fbc45bf6160c7fb878abe6d5b2e'),
+        }
+        source = data['source']
+        if set(source) != set(pins):
+            raise ValueError('Unexpected socket transport files')
+        backup = stage / 'transport-before-a1c64ec.json'
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()
+        def read_source(name):
+            path = stage / name
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise ValueError('Unsafe socket transport source')
+            return path.read_text()
+        def replace(values):
+            for name, value in values.items():
+                with tempfile.NamedTemporaryFile(dir=stage, mode='w', delete=False) as file:
+                    temporary = Path(file.name)
+                    try:
+                        file.write(value)
+                        file.flush()
+                        os.fsync(file.fileno())
+                        os.replace(temporary, stage / name)
+                    finally:
+                        temporary.unlink(missing_ok=True)
+        live = {name: read_source(name) for name in pins}
+        if any(digest(live[name]) not in pair or digest(source[name]) != pair[1] for name, pair in pins.items()):
+            raise ValueError('Unknown socket transport revision')
+        if backup.exists():
+            previous = json.loads(private(backup))
+        else:
+            previous = live
+        if set(previous) != set(pins) or any(digest(previous[name]) != pair[0] for name, pair in pins.items()):
+            raise ValueError('Socket transport rollback source differs')
+        if not backup.exists():
+            write(backup, previous)
+        try:
+            if live != source:
+                replace(source)
+            # Always restart to cover interrupted retries between replacement and restart.
+            run(['docker', 'restart', row['Id']], 60)
+            _, session = executor_session()
+            report = discover(session, existing['sources'])
+            if report['catalogs'] != {'tracker': 11, 'easy_apply': 36} or report['discovery_issues']:
+                raise ValueError('Socket transport catalog differs')
+        except Exception:
+            replace(previous)
+            run(['docker', 'restart', row['Id']], 60)
+            raise ValueError('Socket transport refresh rolled back') from None
+        return {'status': 'ready', 'catalogs': report['catalogs']}
 
     if phase in {'check', 'begin'}:
         if existing and existing['phase'] != 'rolled-back':

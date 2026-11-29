@@ -219,6 +219,26 @@ def test_socket_reconciles_the_existing_profile_for_the_active_deployment():
     assert http.request.call_count == 6
 
 
+def test_transport_refresh_uses_only_the_existing_socket_boundary(monkeypatch, tmp_path):
+    import deploy_control_plane as deploy
+
+    calls = []
+    def remote(action, data=None):
+        calls.append(action)
+        if action == "current":
+            return {"authority": "kamal", "manifest": {"images": {"executor": deploy.PINNED_WORKING_EXECUTOR}}}
+        assert action == "job-app-socket-runtime"
+        assert (data["phase"], data["attempt"]) == ("transport-refresh", "10:1")
+        assert set(data["source"]) == {"job_app_ssh_bridge.py", "job_app_unix_forward.py"}
+        return {"status": "ready", "catalogs": {"tracker": 11, "easy_apply": 36}}
+
+    monkeypatch.setattr(deploy, "remote", remote)
+    assert deploy.job_app_socket_workflow("transport-refresh", "10:1", tmp_path) == {
+        "status": "transport-refreshed", "catalogs": {"tracker": 11, "easy_apply": 36},
+    }
+    assert calls == ["current", "job-app-socket-runtime"]
+
+
 def test_executor_discovery_uses_bracket_paths_and_paginates(monkeypatch):
     from job_app_socket_cutover import discover
     from job_app_executor import APP_CONTRACTS, loopback_catalog

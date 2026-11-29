@@ -83,7 +83,8 @@ def _private_memoryd_writer_dispatch(env):
     return _private_memoryd_dispatch(env, 'memoryd-writer-adapter.yml')
 
 
-JOB_ROUTE_OPERATIONS = ('job-app-route-deploy', 'job-app-route-recover', 'job-app-loopback-check')
+JOB_ROUTE_OPERATIONS = ('job-app-route-deploy', 'job-app-route-recover', 'job-app-loopback-check',
+                        'job-app-transport-refresh')
 
 
 def job_route_dispatch(env):
@@ -2059,6 +2060,11 @@ def job_app_socket_workflow(operation, attempt, directory):
             raise ValueError('Socket route phase refused')
         return result
 
+    if operation == 'transport-refresh':
+        names = ('job_app_ssh_bridge.py', 'job_app_unix_forward.py')
+        updated = ready('transport-refresh', source={name: (ROOT/'scripts'/name).read_text() for name in names})
+        return {'status': 'transport-refreshed', 'catalogs': updated['catalogs']}
+
     def config(enabled):
         destination = Path(directory) / ('socket-proposed' if enabled else 'socket-fallback')
         destination.mkdir(mode=0o700, exist_ok=True)
@@ -2193,6 +2199,9 @@ def execute(args):
         if args.operation in JOB_ROUTE_OPERATIONS:
             if args.local or not job_route_dispatch(os.environ):
                 raise ValueError('Job routes require an approved owner dispatch')
+            if (args.operation == 'job-app-transport-refresh'
+                    and os.environ.get('GITHUB_REPOSITORY') != 'joshyorko/mcp-tunnel-kit-deploy'):
+                raise ValueError('Transport refresh requires the private owner dispatcher')
             if json.loads((ROOT/'config/deploy-images.json').read_text())['images']['executor'] != PINNED_WORKING_EXECUTOR:
                 raise ValueError('Job routes require the checked-in beta.12 pin')
             recovery = args.operation.endswith('-recover')
@@ -2200,7 +2209,8 @@ def execute(args):
                        os.environ.get('GITHUB_RUN_ID','')+':'+os.environ.get('GITHUB_RUN_ATTEMPT',''))
             if not re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', attempt or ''):
                 raise ValueError('Exact Job App route attempt required')
-            operation = 'check' if args.operation == 'job-app-loopback-check' else ('recover' if recovery else 'deploy')
+            operation = {'job-app-loopback-check': 'check', 'job-app-route-recover': 'recover',
+                         'job-app-route-deploy': 'deploy', 'job-app-transport-refresh': 'transport-refresh'}[args.operation]
             return job_app_socket_workflow(operation, attempt, directory)
         if args.operation == 'job-app-route-check':
             from job_app_route_probe import check_source
