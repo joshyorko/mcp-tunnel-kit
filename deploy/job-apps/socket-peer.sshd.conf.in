@@ -8,5 +8,5 @@ Match User mcp-job-socket-peer
     PermitUserRC no
     DisableForwarding yes
     AuthorizedKeysFile /etc/ssh/authorized_keys/mcp-job-socket-peer
-    ForceCommand /usr/bin/python3 -IB /usr/local/libexec/mcp-job-apps/job_app_unix_forward.py
+    ForceCommand /usr/bin/python3 -IB /usr/local/libexec/mcp-job-socket-peer/job_app_unix_forward.py
 Match all

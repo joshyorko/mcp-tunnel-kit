@@ -9,8 +9,8 @@ import socket
 import sys
 
 SOCKETS = {
-    "tracker-mcp": "/run/jht-mcp-peer/mcp.sock",
-    "easy-apply-mcp": "/run/easy-apply-mcp-peer/mcp.sock",
+    "tracker-mcp": "/var/lib/mcp-job-socket-peer/tracker/mcp.sock",
+    "easy-apply-mcp": "/var/lib/mcp-job-socket-peer/easy-apply/mcp.sock",
 }
 LIMIT = 2 * 1024 * 1024
 METHODS = {"initialize", "notifications/initialized", "tools/list", "tools/call", "ping"}
